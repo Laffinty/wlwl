@@ -10,7 +10,7 @@ Usage:
 Defaults:
     SPEC_REPO  = D:\\Project\\wlwl-spec-v1
     WLWL_EXE   = <repo>/impl/target/debug/wlwl.exe
-    PLAN_DOC   = <repo>/docs/plan/wlwl-v0.12.1-build-plan.md
+    PLAN_DOC   = <repo>/docs/history/wlwl-v0.12.1-build-plan.md
 
 Notes:
   * Output is deliberately PURE ASCII: the Windows console codepage is GBK and

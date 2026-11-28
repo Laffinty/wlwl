@@ -1024,13 +1024,13 @@ version)` job **结论 success**（run #44 里 3 个实际步骤全 success：ch
 ⚠ **本轮不改那条断言**（改了就没有守卫了）；⚠ **本轮也不动 `release.yml` 的 `FLAKY_EXIT_CODE`**（那是**策略裁决**，须业主明确指示）。⚠ **下一步的形状（待业主拍板）**：既然本机复现不出，**决定性的一步是「在 CI 上把泄漏的持有者点名」** —— 即加一条**只在 CI 跑**的临时探针：当 `delta != 0` 时用 `NtQuerySystemInformation(SystemExtendedHandleInformation)` **把本进程的句柄表连类型带路径 dump 出来** ⇒ CI 日志里直接写出那个多出来的句柄是什么（文件？事件？子进程？）、指向哪里。
 
 完整变更清单见本文件「[v0.12.1 收口 · 文档同步 + 探针归档]」与「[v0.12.1 收口]」两段；
-构建方案与逐项读数见仓内 `docs/plan/wlwl-v0.12.1-build-plan.md`（随源码 tarball 走）。
+构建方案与逐项读数见仓内 `docs/history/wlwl-v0.12.1-build-plan.md`（随源码 tarball 走）。
 
 ---
 
 ## [v0.12.1 收口 · 文档同步 + 探针归档] — 2026-10-30（CI run #331 全绿 · README 四处误述订正 · 规范参考载体头部对齐 v1.0.4 · 9 个探针整目录归档为单 md）
 
-**本段 = 收口批之后的**文档同步 + 归档**（**零代码改动**）。计划与坐标见 `docs/plan/wlwl-v0.12.1-build-plan.md` §13.2 / §13.7。
+**本段 = 收口批之后的**文档同步 + 归档**（**零代码改动**）。计划与坐标见 `docs/history/wlwl-v0.12.1-build-plan.md` §13.2 / §13.7。
 
 ### 事件
 
@@ -1075,7 +1075,7 @@ version)` job **结论 success**（run #44 里 3 个实际步骤全 success：ch
 3. ⇒ 留着只是**两份会漂移的同源文件** —— **而它已经漂移过了**（下一节）。
 
 ⇒ **可重跑的证据仍在仓内**：`impl/tests/probe/cases/P121_probe_*/main.wll`（9 份，逐字相同）+ 同目录 `expect.json`（断言）⇒ 门禁 `cargo test --locked -p wlwl-cli --test probe`（`EXPECTED_CASE_COUNT = 196`）。
-⇒ **需求清单的承诺同步改**（`docs/plan/wlwl-迁移需求清单.md`）：§J-3 第 3 条与附录 A 的路径指向**归档件 + 可跑夹具**两处，附录 B 的**复现命令改成指向 `impl\tests\probe\cases\`**（新命令**已实测跑通**：p01 / p13 ⇒ exit 0）⇒ 「可直接作为新成员的上手材料与回归基线」这条承诺**仍然成立**，只是路径换了。
+⇒ **需求清单的承诺同步改**（`docs/history/wlwl-迁移需求清单.md`）：§J-3 第 3 条与附录 A 的路径指向**归档件 + 可跑夹具**两处，附录 B 的**复现命令改成指向 `impl\tests\probe\cases\`**（新命令**已实测跑通**：p01 / p13 ⇒ exit 0）⇒ 「可直接作为新成员的上手材料与回归基线」这条承诺**仍然成立**，只是路径换了。
 ⚠ 需求清单是**外部提出**的原文 ⇒ 本轮**只加「订正」批注**（文首一节 + §J-3 + 附录 A/B），**不重写 TinyPage 侧的措辞**。
 
 ### ⚠ 探针漂移（新发现 · 归档时实测）
@@ -1124,7 +1124,7 @@ version)` job **结论 success**（run #44 里 3 个实际步骤全 success：ch
 
 ## [v0.12.1 收口] — 2026-10-30（文档 / 技能包 · 规范仓 v1.0.4 落表 · 附录 A 抄回 · 全量门禁 · 三条实测缺陷修复 + 一条基线重生成）
 
-**本段 = 收口批**：**W-34**（文档 / 技能包）+ **W-35′**（登记 + 附录 A 抄件 + 全量门禁）+ 规范仓 **v1.0.4**（D-21 公共面 58 项 + D-22 `E0014` 触发条件补全）。计划与坐标见 `docs/plan/wlwl-v0.12.1-build-plan.md` §4 / §11.1 / §11.2 五步 / §13。
+**本段 = 收口批**：**W-34**（文档 / 技能包）+ **W-35′**（登记 + 附录 A 抄件 + 全量门禁）+ 规范仓 **v1.0.4**（D-21 公共面 58 项 + D-22 `E0014` 触发条件补全）。计划与坐标见 `docs/history/wlwl-v0.12.1-build-plan.md` §4 / §11.1 / §11.2 五步 / §13。
 
 ### 事件
 
@@ -1181,7 +1181,7 @@ version)` job **结论 success**（run #44 里 3 个实际步骤全 success：ch
 
 ## [v0.12.1 开工 · 第十一波] — 2026-10-29（W-25 中间件原语：限流 / 规则热加载 / 审计 / 真实 IP;公共面 +3 成员）
 
-**本段 = 第十一波**：**W-25**（D-3 / D-5 / D-6 / D-7）+ CI run #328 结论落档。计划与坐标见 `docs/plan/wlwl-v0.12.1-build-plan.md` §4（工作项）/ §11.1（落地清单）/ §13（接替手册）。
+**本段 = 第十一波**：**W-25**（D-3 / D-5 / D-6 / D-7）+ CI run #328 结论落档。计划与坐标见 `docs/history/wlwl-v0.12.1-build-plan.md` §4（工作项）/ §11.1（落地清单）/ §13（接替手册）。
 
 ### 事件
 
@@ -1219,7 +1219,7 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 
 ## [v0.12.1 开工 · 第十波] — 2026-10-29（`std.http` 四节之三：路由 / 静态文件 / 客户端;公共面 +11 成员）
 
-**本段 = 第十波**：`std.http` 的剩余三节（W-18 / W-19 / W-20）。计划与坐标见 `docs/plan/wlwl-v0.12.1-build-plan.md` §4（工作项）/ §11.1（落地清单）。
+**本段 = 第十波**：`std.http` 的剩余三节（W-18 / W-19 / W-20）。计划与坐标见 `docs/history/wlwl-v0.12.1-build-plan.md` §4（工作项）/ §11.1（落地清单）。
 
 ### 事件
 
@@ -1276,7 +1276,7 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 
 ## [v0.12.1 开工 · 第九波] — 2026-10-29（3 个 PHASE + 1 项欠账单独处理;公共面 +8 个成员）
 
-**本段 = 第九波**：**接管后的第一波**（4 个 agent 并行，文件面零重叠）。计划与坐标见 `docs/plan/wlwl-v0.12.1-build-plan.md` §4（工作项）/ §11.1（落地清单）/ §13（接替手册）。
+**本段 = 第九波**：**接管后的第一波**（4 个 agent 并行，文件面零重叠）。计划与坐标见 `docs/history/wlwl-v0.12.1-build-plan.md` §4（工作项）/ §11.1（落地清单）/ §13（接替手册）。
 
 ### 事件
 
@@ -1326,7 +1326,7 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 
 ## [v0.12.1 开工 · 第八波] — 2026-10-29(门禁补跑 —— 修 CI run #323 的 clippy 红;零语义改动)
 
-**本段 = 第八波**：不是新工作项，而是**把 CI 跑红的 13 处 clippy lint 修掉**（**零语义改动**）**并把 clippy 补进本地门禁清单**。事件与坐标见 `docs/plan/wlwl-v0.12.1-build-plan.md` **§13.2「CI 实况」**。
+**本段 = 第八波**：不是新工作项，而是**把 CI 跑红的 13 处 clippy lint 修掉**（**零语义改动**）**并把 clippy 补进本地门禁清单**。事件与坐标见 `docs/history/wlwl-v0.12.1-build-plan.md` **§13.2「CI 实况」**。
 
 ### 事件
 
@@ -1382,7 +1382,7 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 
 ## [v0.12.1 开工 · 第七波] — 2026-10-29(1 个 PHASE + 1 项补做;多 agent 并行)
 
-**本段 = 第七波**：**W-32**（`wlwl check` 两条静态规则 · G-2）+ **G-4①**（模块私有成员 · 实为**证伪结案**），两个 agent 文件面零重叠。计划原文见 `docs/plan/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§13「接替执行手册」**。
+**本段 = 第七波**：**W-32**（`wlwl check` 两条静态规则 · G-2）+ **G-4①**（模块私有成员 · 实为**证伪结案**），两个 agent 文件面零重叠。计划原文见 `docs/history/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§13「接替执行手册」**。
 
 ### 落地清单
 
@@ -1408,7 +1408,7 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 
 ## [v0.12.1 开工 · 第六波] — 2026-10-28(2 个 PHASE 落地;多 agent 并行)
 
-**本段 = 第六波的 2 个 PHASE**（计划 §13.4「再随后」里的 **W-33 / W-30**，文件面零重叠 ⇒ 真并行 2）。计划原文见 `docs/plan/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§13「接替执行手册」**。
+**本段 = 第六波的 2 个 PHASE**（计划 §13.4「再随后」里的 **W-33 / W-30**，文件面零重叠 ⇒ 真并行 2）。计划原文见 `docs/history/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§13「接替执行手册」**。
 
 ### 落地清单（2 项）
 
@@ -1438,7 +1438,7 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 
 ## [v0.12.1 开工 · 第五波] — 2026-10-28(2 个 PHASE 落地;多 agent 并行)
 
-**本段 = 第五波的 2 个 PHASE**（计划 §13.4「随后批」里本轮做的两项 —— **W-15 / W-29**，文件面零重叠 ⇒ 真并行 2）。计划原文见 `docs/plan/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§13「接替执行手册」**。
+**本段 = 第五波的 2 个 PHASE**（计划 §13.4「随后批」里本轮做的两项 —— **W-15 / W-29**，文件面零重叠 ⇒ 真并行 2）。计划原文见 `docs/history/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§13「接替执行手册」**。
 
 ### 落地清单（2 项）
 
@@ -1468,7 +1468,7 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 
 ## [v0.12.1 开工 · 第四波] — 2026-10-28(2 个 PHASE 落地;多 agent 并行)
 
-**本段 = 第四波的 2 个 PHASE**（计划 §13.4「随后批」的前两项 —— **W-11 / W-14**，文件面零重叠 ⇒ 真并行 2）。计划原文见 `docs/plan/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§13「接替执行手册」**。
+**本段 = 第四波的 2 个 PHASE**（计划 §13.4「随后批」的前两项 —— **W-11 / W-14**，文件面零重叠 ⇒ 真并行 2）。计划原文见 `docs/history/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§13「接替执行手册」**。
 
 ### 落地清单（2 项）
 
@@ -1492,7 +1492,7 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 
 ## [v0.12.1 开工 · 第三波] — 2026-10-28(3 个 PHASE 落地;多 agent 并行)
 
-**本段 = 第三波的 3 个 PHASE**（计划 §13.4「优先批」三项 —— 业主 2026-10-28 12:36 裁决 **D2 / D3 / D4a** 的落地）。计划原文见 `docs/plan/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§13「接替执行手册」**。
+**本段 = 第三波的 3 个 PHASE**（计划 §13.4「优先批」三项 —— 业主 2026-10-28 12:36 裁决 **D2 / D3 / D4a** 的落地）。计划原文见 `docs/history/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§13「接替执行手册」**。
 
 ### 落地清单（3 项）
 
@@ -1520,7 +1520,7 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 
 ## [v0.12.1 开工 · 第二波] — 2026-10-28(5 个 PHASE 落地;多 agent 并行)
 
-**本段 = 第二波的 5 个 PHASE。** 计划原文见 `docs/plan/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§11「收尾交接」**。
+**本段 = 第二波的 5 个 PHASE。** 计划原文见 `docs/history/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§11「收尾交接」**。
 
 ### 落地清单（5 项）
 
@@ -1559,7 +1559,7 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 ## [v0.12.1 开工 · 第一波] — 2026-10-27(7 个工作项落地;多 agent 并行)
 
 **本段 = 第一波实现落地的记录(实现侧)。** 计划原文见
-`docs/plan/wlwl-v0.12.1-build-plan.md`;本波的组织方式与未完项见该文档
+`docs/history/wlwl-v0.12.1-build-plan.md`;本波的组织方式与未完项见该文档
 **§11「收尾交接」**。
 
 ### 落地清单(7 项 + W-01 基线)
@@ -1616,8 +1616,8 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 ## [v0.12.1 立项（重做）] — 2026-10-27(迁移需求清单 60 条**全量落地**;**计划阶段**,未动代码)
 
 **本段 = 对外需求清单的逐条裁决结果,不是实现落地。** 计划原文见
-`docs/plan/wlwl-v0.12.1-build-plan.md`(57 条需求编号 → **28 个工作项 / 7 个批次 / 4 个波次**);
-需求来源见 `docs/plan/wlwl-迁移需求清单.md`(TinyPage 迁移项目提出)。
+`docs/history/wlwl-v0.12.1-build-plan.md`(57 条需求编号 → **28 个工作项 / 7 个批次 / 4 个波次**);
+需求来源见 `docs/history/wlwl-迁移需求清单.md`(TinyPage 迁移项目提出)。
 
 ⚠ **本段取代同日 08:13 的那一版**(commit `198e1ec`,已被 `9bd0f46` 删除)。三处方向变更:
 
@@ -1696,7 +1696,7 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 
 ### Changed（文档）
 
-- **新建** `docs/plan/wlwl-v0.12.1-build-plan.md`(本轮计划全文,含 TLS 扩展架构章、
+- **新建** `docs/history/wlwl-v0.12.1-build-plan.md`(本轮计划全文,含 TLS 扩展架构章、
   多 agent 并行编排章、规则侧条款级清单、60 条逐条台账)。
 - **`docs/plan/` 的 v0.12.0 三件 + v1.0 对齐审计**整份原文 `git mv` 归档至 `docs/history/`;
   `docs/plan/README.md` 同步更新索引与「文件去哪了」表。
