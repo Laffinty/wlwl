@@ -1,0 +1,351 @@
+# wlwl v0.12.1 全面静态审计报告（对标 wlwl-spec-v1 v1.0.4）
+
+| | |
+|---|---|
+| **审计对象** | 实现仓 `Laffinty/wlwl`，HEAD = `b3bfad6`（v0.12.1 正式版发布结果入账；工作树干净） |
+| **对照标准** | [`Laffinty/wlwl-spec-v1`](https://github.com/Laffinty/wlwl-spec-v1) **v1.0.4**（11 册）；审计基准读本仓次级规范载体 [`../wlwl-spec-reference.md`](../wlwl-spec-reference.md)（来源基线 v1.0.4） |
+| **审计日期** | 2026-11-28 |
+| **审计方式** | **纯静态**（逐行读码 + 规范条款逐条对拍；实现仓源码约 11.7 万行 / 12 crates）。8 路子领域并行审计 + 汇总方对全部 P0 与抽样 P1 **逐条复读核实** |
+| **发现总计** | **59 条**：**P0 × 3** · **P1 × 18** · **P2 × 38**（编号 SR-001…SR-059） |
+| **审计者结论** | v0.12.1 的公共面、错误码表、附录 A/G 三方对拍、全部已登记差异（X-01…X-31）与 v0.12.1 三大件（TLS 扩展 / B-2 唤醒一个 / B-6 兜底臂）**均实测合规**；但求值器核心存在 **3 条 P0 级语义/健壮性缺陷**（均已由汇总方复读确认），其中 1 条直接破坏 §3 的 E0024 语义。建议按 §11 的三批处置推进 |
+
+---
+
+## 0 本文档的契约
+
+- **是**：一份**可证伪**的静态审计 —— 每条发现带 `文件:行号`、规范条款、代码证据与建议修法。
+- **是**：下一轮（v0.12.2 或补丁轮次）的**工作输入** —— §11 给出三批处置切分。
+- **不是**：动态验证报告 —— 除 3 条 P0 由汇总方做代码级复读确认外，各发现未在运行时复现（本机 cargo 门禁读数见 §3）。
+- **不是**：对已登记差异的重审 —— 一致性册 §5.4 的 **X-01…X-31**（全部「已实现」）、在案待办（E0103 span ④ 等）、计划登记的降级（⑬⑭⑮ 等）**均按「与登记读数一致即不是缺陷」处理**；只有**与登记读数不一致**或**应登记而未登记**的才入清单（见 §10）。
+
+### 0.1 状态标记
+
+| 标记 | 含义 |
+|---|---|
+| **确认** | 代码路径无歧义，静态推演可完全确定行为 |
+| **确认（已复读）** | 汇总方逐行复读过代码，与子审计结论一致 |
+| **疑似** | 静态推导完整但缺运行时复现，或条款解读存在歧义（文中写明缺什么） |
+
+---
+
+## 1 一句话结论
+
+> **规范符合性的「骨架」是好的**：公共面 288 员/25 命名空间三方一致、错误码表零新增零缺失、X-01…X-31 全部收敛落地、§8.6 丢弃点矩阵 8 格齐备、§17 结构化并发六项重点修复（X-01/X-02/X-23/X-24/B-1/B-2）全部有代码与契约。**但本轮新挖出 3 条 P0**：① 闭包调用把捕获环境的全部单元格升级为可变 ⇒ `SET` 不可变绑定**不再报 E0024**（直接违语言册 §3.3 与 X-13 的登记口径）；② `i64::MIN / -1` 与 `%` 触发 Rust 整数溢出 panic（exit 101、无诊断，违 §11 的「失败可见」纪律）；③ `CHANNEL_TRY_SEND/TRY_RECV` 唤醒停泊对端走裸 `enqueue`，被唤醒方**永久搁浅**（X-24 修过的同款陷阱在 TRY 路径漏改）。另有 18 条 P1（语义偏差、漏报错报、扩展机制边界）与 38 条 P2（健壮性/性能/文档漂移）。
+
+---
+
+## 2 方法与覆盖面
+
+### 2.1 八路子领域审计
+
+| 路 | 领域 | 覆盖代码 | 对拍规范章节 | 发现 |
+|---|---|---|---|---|
+| A1 | 词法/语法/AST/Formatter | wlwl-lexer、wlwl-parser、wlwl-ast、wlwl-formatter（约 7.9K 行） | 语言册 §1、§12、§11、附录 A | 11 条（4 P1 / 7 P2） |
+| A2 | 求值器核心语义 | wlwl-eval/lib.rs（28.1K 行）、wlwl-value、registry.rs、stdlib_mirror.rs | §2–§7、§18、§19、附录 G、附录 H | 13 条（2 P0 / 5 P1 / 6 P2） |
+| A3 | 错误模型与诊断 | wlwl-error、eval 错误模型部分、diag_output.rs | §8、§11 | 5 条（1 P1 / 4 P2） |
+| A4 | 并发运行时 | runtime.rs、channel.rs、task.rs、yield_split.rs、eval 并发部分 | §17、§16、§19、附录 H | 9 条（1 P0 / 3 P1 / 5 P2） |
+| A5 | OOP/行为类型/模块/类型检查 | wlwl-types、eval/parser OOP 部分、protocol.rs | §9、§13–§16、附录 E、附录 G | 5 条（5 P2） |
+| A6 | 标准库核心面 | io/fs/json/format/collection/stats/math_ext/test_native/kernels + wlwl-toml + R1 门面 wl/std/*.wll | 标准库册 §1–§8 | 6 条（2 P1 / 4 P2） |
+| A7 | 标准库文本/安全面 | text/sanitize 全族/regex/encode/unicode/result | 标准库册 §11–§13、§16、§22 | 3 条（1 P1 / 2 P2） |
+| A8 | 系统面/扩展/CLI | time/rand/env/process/compress/net/tcp/log/sync/signal/ai/agent + wlwl-ext + wlwl-cli + ext/wlwl-tls-ext | 标准库册 §9–§10、§15、§17–§21、§23–§26 | 7 条（2 P1 / 5 P2） |
+
+### 2.2 汇总方复读核实的条目
+
+- **全部 3 条 P0**（SR-001 / SR-002 / SR-003）—— 逐行复读，结论「确认（已复读）」。
+- 抽样 P1：SR-008（Cell 快路径）、SR-011（控制流丢令牌的静态路径）、SR-018（UNIQ 平方级）、SR-020（FFI 截断）—— 复读一致。
+
+### 2.3 证据边界（防过度解读）
+
+- ❌ 未在运行时复现任何一条（静态推演为主）；标注「疑似」的条目需要一条判别性用例定案。
+- ❌ 本机门禁只覆盖 Windows 平台；`#[cfg(unix)]` 段的合规性依据 CI（run #341 起三平台全绿）+ 本轮静态读码。
+- ✅ 防误报三件套先读后审：一致性册 §5.4 全表、代理工作说明 §5、docs/adr/ 0008–0035。
+
+---
+
+## 3 门禁基线（本机实测，2026-11-28）
+
+| 门禁 | 读数 | 说明 |
+|---|---|---|
+| `cargo test --locked --all-targets --no-fail-fast` | **137 个 result / 135 个 target 0 failed；3490 passed / 9 failed** | **9 failed 全部是环境性、集中在 2 个 target**：`wlwl-error --lib`（5）与 `stdlib_appendix_a_sync`（4）的守卫**刻意不回落**仓内抄件，要求规范仓检出在同级目录或 `WLWL_SPEC_PATH` / `WLWL_SPEC_V1_DIR`（本机未检出 `wlwl-spec-v1`）⇒ CI 由 spec checkout 步骤提供 ⇒ **非实现缺陷**（两处 panic 文本自己写明这一设计，与 ci.yml 现状一致） |
+| `cargo fmt --all -- --check` | **0 diff** | 本机实测 |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | **0 error** | 本机实测（与 ci.yml 逐字同命令） |
+| `cargo deny` / `cargo doc -D warnings` | 本轮未重跑 | 最近权威读数 = CI run #341 三平台全绿（见 [`../history/wlwl-v0.12.1-functional-audit.md`](../history/wlwl-v0.12.1-functional-audit.md) §证据） |
+| 规范侧 | 镜像 v1.0.4、重建幂等、附录 A/G 三方对拍绿 | 沿用收口批实测（run #341 + `audit_member_threeway.py`） |
+
+> ⚠ **注意**：本机测试跑动时的读数基于**本机重新物化的 Cargo.lock**（主仓 lock 不入库 ⇒ 依赖解析随当天 crates.io 漂移，这正是 functional-audit T-09 已登记的「主 workspace 依赖集未冻结」残留项）。
+
+---
+
+## 4 P0（3 条）
+
+### SR-001【P0】闭包每次调用把捕获环境的全部单元格升级为可变 —— `SET` 不可变绑定不再报 E0024
+
+- **位置**：`impl/crates/wlwl-eval/src/lib.rs:12535-12540`（`invoke_closure` 升级循环）；捕获源 `lib.rs:9657`（`env: self.env.clone()`，共享同一批 cell `Rc`）
+- **条款**：语言册 §3.3（可变标志「一经设定不再改变」、闭包按**原标志**判定可写）、§3.4（E0024）；一致性册 **X-13** 登记读数「可变性建绑定时定、**永不变**」
+- **证据**：
+  ```rust
+  // [v0.4 spec Sec. 6.4 / 附录 E.4.6 E-CloCap] Upgrade every cell
+  // in the captured environment to MUTABLE.
+  for scope in &captured_scopes {
+      for cell in scope.values() {
+          cell.borrow_mut().mutable = true;
+      }
+  }
+  ```
+  值层自己的注释明写该规则**已废除**：`wlwl-value/src/lib.rs:1846-1850`「there is no closure-capture upgrade (**removed from v0.6**; the v0.4/v0.5 "first closure call upgrades cell" rule was deemed too magical and removed)」。E0024 的判据就是 cell 的 `mutable` 标志（`lib.rs:12173` 起的 SET 路径）⇒ 调用**任意**函数后，调用方词法作用域里**全部**不可变绑定变可写。
+- **后果**：`LET(x, 1); LET(f, FUN((), x)); f(); SET(x, 2);` 规范必须报 E0024，实现**成功改写**。顶层每个函数调用都会把全局不可变绑定集体升格 —— §3 的不可变性、X-13 的登记口径、`e0024` 契约（只测「不经过函数调用」的形态）全部被架空。
+- **建议修法**：删除该升级循环（§3.3 语义下 `SET` 依赖单元格原标志即可）；补契约「闭包调用后 `SET` 不可变捕获绑定 ⇒ E0024」（现有测试全都不覆盖「调用函数后再 SET」这一形态，所以今天全绿）。
+- **置信度**：**确认（已复读）**。
+
+### SR-002【P0】`/` 与 `%` 的 `i64::MIN ÷ -1` 整数溢出 panic（exit 101、零诊断）
+
+- **位置**：`impl/crates/wlwl-eval/src/lib.rs:7226`（`builtin_div`）、`lib.rs:7267`（`builtin_mod`）
+- **条款**：语言册 §2.2（溢出失败必须可见，同族走 E0035）；§11 的失败可见纪律；同文件 `builtin_substr`（:3166-3178）已为同族问题写过专项修复说明
+- **证据**：两处只挡除零（`if *i2 == 0 { E1003 }`），随后直接 `i1 / i2` / `i1 % i2`。Rust 的 `i64::MIN / -1` 与 `i64::MIN % -1` 是**整数溢出 panic**（debug/release 均崩），`catch_unwind` 之外的进程级后果 = exit 101 + 裸 panic 文本。同族 `+` / `-` / `*` / `NEG` 都有 checked 判定报 E0035，唯 `/`、`%` 缺。
+- **后果**：`/(INT(-9223372036854775808.0), -1)` 一类**合法程序**使解释器裸崩，无诊断、无错误码归属。
+- **建议修法**：两处各加一行 `if *i1 == i64::MIN && *i2 == -1 { return Err(E0035 …); }`（消息与 `+/-/*` 同族）；补一条契约用例。
+- **置信度**：**确认（已复读）**。
+
+### SR-003【P0】`CHANNEL_TRY_SEND` / `CHANNEL_TRY_RECV` 唤醒停泊对端走裸 `enqueue` —— 被唤醒方永久搁浅
+
+- **位置**：`impl/crates/wlwl-eval/src/lib.rs:6353-6356`（TRY_SEND 成功臂）、`:6388-6391`（TRY_RECV 成功臂）→ `channel_reenqueue_woken`（:6004-6011，只 `enqueue`）；对照组：SEND/RECV 走 `wake_channel_op_waiter`（:6068-6070 / :6221-6239，会转任务状态）
+- **条款**：并发册 §17.2.1（配对成功的双方都被标记为**就绪**）、附录 H.3.5/H.3.6（恢复半 `τ.state := pending`）
+- **证据**：`pop_receiver_waiter()` 已把对端**摘出等待名单**，随后只 `enqueue(tid)` 不转状态；而 `runtime.rs:692-699` 的 `begin_run` 对 `Suspended` 直接返回 `None` ⇒ 该任务被弹出运行队列后被跳过 —— **既不在等待名单、也不在就绪态、再无任何唤醒路径可达**。X-24 的修法注释自己就写着这个陷阱（「此前只 enqueue ⇒ 任务仍 Suspended ⇒ begin_run 拒绝运行」），SEND/RECV/CLOSE 三条路径都改了，**TRY 两条漏改**。
+- **后果**：停泊接收方/发送方被 TRY 操作唤醒后**永久搁浅**：其后续副作用永不发生；同步通道的值滞留 buf（`CHANNEL_LEN` 可观察）；若被 `AWAIT` 得 `E0053`，否则在作用域退出时被静默硬取消。现有 TRY 契约测试均无「停泊对端并存」形态，测不到。
+- **建议修法**：两处 `channel_reenqueue_woken(ev, woken)` 改为逐个 `ev.scheduler.wake_channel_op_waiter(tid)`（一行×2）；补一条「TRY_SEND 唤醒停泊接收方」契约。
+- **置信度**：**确认（已复读）**。
+
+---
+
+## 5 P1（18 条）
+
+> 格式：编号｜标题 —— 位置；条款；要点；修法；置信度。详版证据在各路子审计原始记录中均有，此处保留可直接定位的最小证据。
+
+### 词法 / 语法 / Formatter（A1）
+
+**SR-004**｜Formatter 对「插值体含多语句块」产出空 `${}`：表达式静默丢失 + 幂等被破 —— `impl/crates/wlwl-formatter/src/lib.rs:341`（`render_inline(e).unwrap_or_default()`，根因 :85-93）。`${(A(1); 2)}` 是合法程序（§1.8 插值体按完整表达式语法），多语句块无 inline 形态 ⇒ 写出**空** `${}` ⇒ 再解析为 `Interpolated([])`（同时击穿 ast/lib.rs:56-57 的「at least one part」不变量）⇒ 二次 fmt 得 `""` ⇒ 一次 fmt 输出与二次不相等（幂等破坏），且被丢弃的是**带副作用的表达式**。formatter 的 100+ fixtures **无一条插值用例** ⇒ 测不到。修法：`StrPart::Expr` 分支改用 `render(e, 0)`；`unwrap_or_default` 换显式报错；补插值 fixtures。**确认**。
+
+**SR-005**｜字符串/字节串字面量接受裸 CR（LF 报 E0002、CR 静默收进值）—— `impl/crates/wlwl-lexer/src/lib.rs:838-845`（read_string 兜底臂）、`:575-590`（read_bytes 同款）。§1.8 的 `string_element` 排除换行，而 §1.1 明文 `\r` 是三种等价换行之一 ⇒ `"a<CR>b"` 应与 `"a<LF>b"` 同报 E0002，实测路径 rc=0、值内含 0x0D。D11-026 的换行测试只覆盖 token 间与块注释内，字符串内部未覆盖。修法：两处兜底分支把 `b'\r'` 与 `b'\n'` 同判 E0002；补一条判别性测试。**确认**。
+
+**SR-006**｜解析/词法/格式化全链路无递归深度上限，深层嵌套栈溢出且不可诊断 —— `impl/crates/wlwl-parser/src/lib.rs:770/2688/679`、`wlwl-lexer/src/lib.rs:1228/1263/878`、`wlwl-formatter/src/lib.rs:453`、`wlwl-ast/src/stable.rs:82`。四条递归路径均无深度计数；CLI 用 512MB 线程缓解，但**库 API（`wlwl_parser::parse` 公开面）只有默认 8MB 栈**；栈溢出不是 panic，`catch_unwind` 接不住 ⇒ 无任何诊断、退出码不在规范表内。eval 侧同类问题已按 `MAX_CALL_DEPTH=2000`「标定 + 保守取值」收敛，本侧未做同款。修法：按 eval 侧同款流程给四条递归路径加标定上限（超限报既有解析码）。**确认**（无上限）；崩溃阈值未实测。
+
+**SR-007**｜插值体内所有 AST 节点 span 指向内层假坐标（1:1 起），用户可见诊断错位 —— `impl/crates/wlwl-lexer/src/lib.rs:915-933`（内层 `lex` 以插值体为坐标系，无重映射）、`wlwl-parser/src/lib.rs:2496-2527`。第 10 行的 `"${nope}"` 里未定义名 E0020 会报「line 1」。违 §11.1 的位置字段语义。修法：`read_interp_body` 记录内层体在源文件的起始 (line,col)，对内层 token span 做一次性平移。**确认**。
+
+### 求值器核心（A2）
+
+**SR-008**｜累加器快路径放宽 `+`/`CONCAT` 的操作数类型：识别命中时标量右操作数被静默追加，未命中报 E0030 —— `impl/crates/wlwl-eval/src/lib.rs:7102-7108`（`+` 的 Cell 分支）、`:2904-2916`（CONCAT 同款）。`LET MUT(acc, []); WHILE(<(LEN(acc),3), SET(acc, +(acc, 5)));` 被识别 ⇒ 输出 `[5,5,5]`；同一形状只要多一处 `acc` 普通读（判 miss）即报 `E0030: cannot add ARRAY and INTEGER`。违 §4.3 的 `+` 类型规则与 ADR-0032 S4 自己的验收判据「识别成功时输出与不识别时逐字节相同」。修法：Cell 分支右操作数非 `Array`/`Cell` 走原类型错分支。**确认（已复读）**。
+
+**SR-009**｜`acc_cell_share` 不检查被调者是否被用户遮蔽 —— `lib.rs:10429-10447`（对照字典版 `acc_dict_share:10487` 有 `self.env.get(callee).is_some()` 防护，数组版缺）。`allow_builtin_shadow` 下用户函数拿到共享可变 cell ⇒ 循环中途无 `SET` 的旁路观察值随原地追加变化（违 §19.1 值语义）。触发面窄（需特性开关）。修法：照抄字典版的遮蔽检查。**确认**。
+
+**SR-010**｜strict_types 边界检查没有 INTEGER→FLOAT 放宽 —— `lib.rs:12484-12520`（纯字符串等值比较）。违 §5.2.1（「INTEGER 满足 FLOAT……静态层的判定必须一致」）与 ADR-0010 的明确决定（silent upcast even under strict）；ADR 记载的落点 `strict_types_invocation_check` 在现源码已不存在。`FUN((x: FLOAT), x)` 传 `1` 在 strict 下报 E0033。修法：比较前加数值放宽；补契约。**确认**。
+
+**SR-011**｜控制流构造把 Transfer 转移出来的未消费令牌静默丢弃 ⇒ E0103 漏报（4 处同族）—— `lib.rs:9933-9954`（IF 无 else）、`:10194-10199`（WHILE 条件）、`:13285`（MATCH default 臂）、`:10239`（FOR 迭代源）。条件/scrutinee/迭代源按 Transfer 读走令牌后，命中臂结果（`eval_expr(then_branch)` 等）不并回集合 ⇒ `LET(a, [ERR("x")]); IF(a, 0);` 一条 E0103 都不报。X-17 的登记读数只覆盖语句值丢弃点，控制流这一族不在登记内。修法：四处收尾把源 Outcome 的 `unconsumed` 并集挂到结果（同 `eval_match` 命中臂的 `distribute_unconsumed` 机制）。**确认（静态路径已复读）；运行时复现待补**。
+
+**SR-012**｜MATCH / LET 的字面量模式用同型相等，不满足 §7.2「按 §2.4 相等匹配」—— `lib.rs:13218-13227`（`values_equal_loose` 落兜底 `false`）。§2.4 规定 `==(1, 1.0)` 为 TRUE ⇒ `MATCH(1.0, [[1, "int"]])` 按规范应命中，实现落 default。修法：字面量模式改走 `values_equal`（容器型字面量模式不存在，无副作用面）。**确认**。
+
+### 错误模型（A3）
+
+**SR-013**｜`==` / `!=` 对 `ERR` 操作数返回布尔而非透传该 ERR（令牌半边对、值形状半边缺）—— `lib.rs:7280-7288`（`builtin_eq`/`builtin_ne` 直接 `values_equal` 返回 Boolean）。语言册 §2.4 明文「任一操作数为 `ERR` 变体时，比较函数**不求布尔**，而是透明传播该 `ERR`」；§8.3 同。实现把 `==` 放进消费者注册表跳过透明短路，只落了令牌转移（`e0103_contract` 的 s861 用例只钉令牌）⇒ `TYPE(==(ERR("x"),1))` = `"BOOLEAN"`、`==(ERR("x"),ERR("x"))` = `TRUE`，规范要求两者都是那个 ERR 本身。`:6792` 的注释自己引用了 §2.4 —— 属「读到了、只做了一半」。修法：两内建入口先判 `Value::Err` 操作数，命中即透传；补值形状契约。**确认**。
+
+### 并发（A4）
+
+**SR-014**｜§17.8「每轮调度前取消扫描」缺失：挂起中被 `TASK_CANCEL` 的任务不生效 —— `impl/crates/wlwl-eval/src/runtime.rs:743-750`（`dispatch_cancellations` 只清 run_queue）、`lib.rs:11119-11136`（取消检查仅覆盖进入运行的任务）。对 Suspended 目标只置 `cancel_requested`、不入队 ⇒ 标志永不被观察；`AWAIT` 驱动循环空转后报 `E0053` 而非规范要的 `ERR(kind="Cancelled", task, reason)`。修法：调度空转点扫描「`cancel_requested && Suspended(通道停泊)`」的任务 ⇒ 转 Cancelled + 清等待登记 + `wake_dependents`。**确认**。
+
+**SR-015**｜无人 `AWAIT` 的同作用域通道死锁不报 E0065 —— `lib.rs:11874-11933`（L1 检测唯一调用点在 AWAIT 驱动循环内）。§17.7 严格态要求死锁抛 E0065 并终止（exit 1）；若死锁兄弟无人 AWAIT，`pop_scope` 排干后直接硬取消 ⇒ 程序 exit 0，E0065 不可达。修法：`scheduler_run_until_idle` 空转退出前对每个含停泊任务的作用域跑一次 L1。**确认**。
+
+**SR-016**｜AWAIT 驱动循环在「同作用域仍有 socket/async 停泊兄弟」时过早放弃 ⇒ 误报 E0053 —— `lib.rs:11828-11864`（socket/async 分支只检查目标自身是否停泊）。服务器常态（worker `RECV(ch)` 等连接 handler 喂值）下循环不 pump 就绪队列直接 break；与排干循环的 `socket_waiter_count() > 0` 口径不一致。修法：目标非 socket/async 停泊时，若存在任意等待者则 pump 后 continue。**确认（代码路径）；建议服务器型夹具复证**。
+
+### 标准库核心面（A6）
+
+**SR-017**｜成员 `FORMAT` / `FORMAT_NAMED` 的字典实参渲染把键序改写成字典序，与全局内建 `FORMAT` 分叉且未按「刻意分歧」体例登记 —— `impl/crates/wlwl-std/src/format.rs:149-181`（走 serde_json `Map` 迭代）、`:505-511`（经 `wrap` 进 serde_json 中间表示；workspace 未启用 `preserve_order` ⇒ BTreeMap 字典序）。标准库册 §4 明文「本成员与全局内建 FORMAT 是**同一个函数**」，渲染以 §2.5/§10.7 的 `STR` 口径 = **插入序**为准；§4.1 只登记了 RESULT 渲染一条刻意分歧。同仓 io.rs 的 PRINT 已把同款问题修掉（io 侧 F-01），format 未跟进；`format_contract` 无键序断言。修法：迁出 `wrap` 直通 `Value` 渲染（照 io 先例），或按 §4.1 体例登记分歧并钉两路输出。**确认**。
+
+**SR-018**｜`UNIQ` 仍是 O(n²)，违标准库册 §5.3 的规范性复杂度条款，且旧豁免注已失效 —— `impl/crates/wlwl-std/src/collection.rs:620-634`（`out.iter().any(values_equal)` 线性扫描）。§5.3 明文「依赖 DICT 的成员（UNIQ / GROUP_BY / DEDUP_BY / KEY_BY）整族代价**必须**是 O(n) 期望」；规范实现注把平方级归因于字典线性扫描并承诺「字典改哈希索引后整族随之达标」—— 该前提已随 X-04 兑现，GROUP_BY/DEDUP_BY/KEY_BY 均已 `HashMap` 达标，但 UNIQ 的平方来源是**它自己的去重扫描**（不走字典）。代码注释诚实承认「把 UNIQ 做成线性是一次独立的设计裁决」，但**一致性册 §5.4 没有这条登记** ⇒ 现状是靠一条已失效的实现注悬置硬条款。修法：二选一 —— ① 给 `Value` 定哈希语义（处理 NaN / `1` vs `1.0`）立项收敛；② 按 §5.4 体例显式登记「UNIQ 仍呈平方级」并给收敛路线。**确认（已复读）**。
+
+### 文本/安全面（A7）
+
+**SR-019**｜`HTML_SANITIZE_SCRIPT` 对含 INTEGER/INSTANCE 键的字典产生原生诊断，违 §13.4「没有任何值能让它出错」—— `impl/crates/wlwl-std/src/sanitize.rs:124-127` → `json.rs:488-491`（`value_to_json` 对字典键写死 `Value::String` 否则 `Err(bad(...))`）。语言层合法字典键含 INTEGER/INSTANCE（§2.1 明列三型，`dict_key_type_gate` 放行）⇒ **合法值**得到 E0030。`sanitize_contract` 的 SCRIPT 段只喂字符串键容器，照不到该角。修法：① 成员内先把非 STRING 键按 §2.1 序列化成 JSON 对象键；或 ② 走一致性册登记为已定义例外；或 ③ 复用 `std.json::STRINGIFY` 的既有边界。**确认**。
+
+### 扩展机制 / CLI（A8）
+
+**SR-020**｜扩展 FFI 边界：`text.len() as u32` 截断可致堆溢出 —— `impl/crates/wlwl-ext/src/registry.rs:236-249`。`host_alloc(text.len() as u32 + 1)` 按**截断后**的 u32 分配，`copy_nonoverlapping(..., text.len())` 按**全量** usize 拷贝 ⇒ 实参 JSON ≥ 2³² 字节时堆溢出。触发需 4 GiB 实参（可达性低），但属信任边界上的真实内存安全缺陷。修法：分配前判 `text.len() > u32::MAX - 1` ⇒ 报 E0030；不改 ABI。**确认（已复读）**。
+
+**SR-021**｜Windows 依赖项 DLL 搜索顺序仍含 CWD/PATH，注释高估了防护 —— `impl/crates/wlwl-ext/src/dynlib.rs:74-92`。`LOAD_WITH_ALTERED_SEARCH_PATH` 只把「应用程序目录」替换成「DLL 目录」；**依赖项**解析仍按标准顺序走 CWD 与 PATH ⇒ 主 DLL 本体（绝对路径）不可劫持，但扩展依赖的库可被 CWD/PATH 同名 DLL 劫持 —— 注释「CWD 里放一个同名 DLL 劫持不了它」与实际语义不符。修法：改用 `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`（KB2533623），或在注释与扩展文档如实写明残留搜索面。**确认**（Microsoft 文档语义明确）。
+
+---
+
+## 6 P2（38 条）
+
+> 一行一条：编号｜标题 —— 位置；一句话；修法方向。
+
+### A1 词法/语法/AST/Formatter
+
+- **SR-022**｜`expect_specific` 每次调用无条件 `clone` + `format!` —— `parser/lib.rs:630-631`、`:775`。解析主通道每个标点白付一次 Debug 格式化分配。修：`actual` 移入错误分支、判别匹配用 `mem::discriminant`。
+- **SR-023**｜`render_float` 对非有限浮点输出 `inf.0`，fmt 输出不可再解析 —— `formatter/lib.rs:379-386`；入口可达（`"1e999".parse::<f64>()` = Ok(inf)，lexer :462-471）。`fmt --check` 会把这类文件判偏离。修：非有限浮点显式拒绝并给诊断。
+- **SR-024**｜`stable_tree` 逐节点整子树序列化 + 逐子树重扫 ⇒ O(n²) 哈希成本 —— `ast/stable.rs:82-103`、`:230-235`。万节点级 doc-id 生成开销显著。修：自底向上复用子结果。
+- **SR-025**｜数组/字典/模式/子句表/导入名表接受尾逗号，接受面超出附录 A.2 且族内口径不一 —— `parser/lib.rs:2580-2584`、`:1177-1199`、`:1803-1810`、`:2085-2091`。修：登记为宽容扩展或统一收紧（报 E0012）—— 属裁决项。
+- **SR-026**｜字节串字面量作模式被拒（E0010），附录 A.2 的 `Literal` 含 `bytes_lit` —— `parser/lib.rs:1132-1140`。修：pattern 臂折叠 BytesLit 或登记差异。
+- **SR-027**｜裸 CR 文件的行号计数不增（`bump` 只认 `\n`），诊断全部报 line 1 —— `lexer/lib.rs:255-265`。修：`\r`（且下一字节非 `\n`）也进位行号。
+- **SR-028**｜AST 公开 `Display` 不转义且插值走 `{:#?}`，产出非法文本；两处文档不变量/注释失真 —— `ast/lib.rs:176-198`、`:56-57`、`:74-79`。修：Display 复用 formatter 渲染或降级为 Debug 别名；订正注释。
+
+### A2 求值器核心
+
+- **SR-029**｜NaN 比较口径偏离 IEEE：`<=(NaN,NaN)` / `>=(NaN,NaN)` 返回 TRUE —— `lib.rs:7310-7318`（`partial_cmp.unwrap_or(Equal)`）。修：无序 ⇒ 全 FALSE，或按 §18.5 体例成文声明口径。
+- **SR-030**｜`INT` 对恰为 2^63 的 FLOAT 差一漏判：饱和转型成 `i64::MAX` 而非 E0035 —— `lib.rs:1924-1936`（`> i64::MAX as f64` 应为 `>=`，且注释里「wrapping cast ⇒ i64::MIN」的说法已过时）。
+- **SR-031**｜`REPEAT` / `PAD_*` 对超大 n 直接分配 ⇒ allocator abort（非 panic、无诊断、退出码无归属）—— `lib.rs:2086-2122`。修：`n * len` 超阈值报 E0035，或登记口径。
+- **SR-032**｜`CONCAT(String,String)` 返回码点数组（§18.3 明文 CONCAT 是两数组连接，非字符串拼接）+ `INDEX(String)` 用字节位置（其余字符串下标全为码点坐标）—— `lib.rs:2926-2931`、`:2995-3012`。是否属「保留的兼容行为」未见于登记。修：报 E0030 / 换码点坐标，或登记。
+- **SR-033**｜求值热路径无谓深拷贝：变量读 clone 整值（Array 深拷）、每次调用克隆全部 caller 作用域表、闭包创建克隆全环境 —— `lib.rs:9457` + `wlwl-value/lib.rs:1736`、`:12547`、`:9657`。大数组在循环里每读一次深拷一次。修：Array/String 走 `Rc` + 写时复制（字典已是该形状）；调用帧共享。
+- **SR-034**｜闭包捕获环境构成 Rc 强引用环（f → env(全局 scope) → cell(f) → f），顶层递归函数按份泄漏环境 —— `lib.rs:9654-9658` + `wlwl-value/lib.rs:1525-1528`。长驻程序按全局绑定数放大。修：特定绑定降 `Weak` 或登记为已知偏差。
+
+### A3 错误模型
+
+- **SR-035**｜模块顶层静默吞掉 `Signal::Return`（与程序顶层行为不一致）—— `lib.rs:9376-9387`。同一形态走程序入口报 E0102/E0014，走模块加载成功。修：对 Return 至少报 E0014，或登记为 IMPORT 转发的有意设计。
+- **SR-036**｜X-31 措辞残留：`EXPECT_ERR` 两处注释仍写「OK(载荷)」，代码已是 OK(整个 ERR) —— `wlwl-std/src/test_native.rs:12`、`:99-105`。防下一个读者按旧措辞「修」代码。
+- **SR-037**｜`PANIC(msg)` 不校验 `msg` 是 STRING/DICT（§8.4「必须是」）—— `lib.rs:9716-9725`；同族 `ERR(e)` 有 E0030 校验。违例诊断码规范未定 ⇒ 修法或登记需一次口径确认。**疑似**（条款歧义）。
+- **SR-038**｜`W0001` 枚举注释陈旧（仍写 "undefined name (read)"，实际发射点全是清单体检）—— `wlwl-error/lib.rs:208`。
+
+### A4 并发
+
+- **SR-039**｜取消不清通道等待登记（H.4.3 偏差）：可与已取消任务「配对」、同步通道 buf 残留值 —— `runtime.rs:1794-1845`（清 socket/async/定时器，独缺通道分支；有测试把旧行为钉成故意）。修：`cancel_suspended_task` 按 YieldReason 调 `channel.remove_waiter`；同步更新钉旧行为的测试。
+- **SR-040**｜已取消作用域里 `SPAWN` 的新任务不继承取消 —— `lib.rs:5003-5007`（`register_task` 返回的 `was_cancelled` 被丢弃）。修：`was_cancelled` ⇒ 对新句柄 `request_task_cancel`。
+- **SR-041**｜`force_cancel` 的非停泊分支不 `wake_dependents`（防御性缺口）—— `runtime.rs:960-964`。当前两轮排干使该分支实际不可达。修：补一行 wake。
+- **SR-042**｜调度热路径深拷贝与线性扫：`begin_run` 每次 `task.body.clone()`（**深拷整棵 AST**，与 `builtin_spawn` 注释「仅复制 Box 指针」不符）、每步 clone 整段 AST、`enqueue` 线性查重、`wake_dependents`/`wake_due_sleepers`/`expire_deadlines` 全表扫 —— `runtime.rs:700-701`、`lib.rs:11539-11552`、`runtime.rs:662-666`、`:756-768`、`:1548-1592`。修：body/segments 改 `Rc<Expr>` 共享；查重配 HashSet；到期扫描用最小堆。
+- **SR-043**｜规范镜像内部矛盾：附录 H.6 末段实现注称「参考实现当前**不**唤醒停泊在已关闭通道上的发送方」，与 §17.2.3 实现注、X-01 登记、代码现状（`channel.rs:242-255` 均已唤醒）冲突 —— `docs/wlwl-spec-reference.md:3155-3157`。属**规范载体订正**（同步规范仓源册），非实现改动。
+
+### A5 OOP/模块/类型检查
+
+- **SR-044**｜`wlwl check` 并发契约分析的命名函数展开是指数路径 —— `wlwl-types/src/check.rs:1432-1436`、`:1504-1518`。`f1(){f2();f2()}…f29(){f30();f30()}` 的 30 层无环链即 2^29 次体走查；LSP 同受害。修：按 `(函数名, depth)` 记忆化或给展开预算（超限降级为 notice）。
+- **SR-045**｜重复 `init` 键在 NEW 与方法/属性查找两条路径生效的是不同成员 —— `lib.rs:4201-4211`（`entry.init` 取后者）vs `:3964-3971`（CALL_METHOD 线性 find 命中前者）。修：构造 ClassEntry 时折叠同名（与 §3.2 重绑定语义一致）。
+- **SR-046**｜OOP 内建两处陈旧注释与现行实现/规范相反（THIS token「按实例持久」—— 实际每方法体重置；NEW 元数「E0051」—— 实际 E0050）—— `lib.rs:4406-4429`、`:4053-4054`。回归隐患，改注释即可。
+- **SR-047**｜静态并发分析对空名单 `wlwl:std.*` 导入的镜像与运行期不符 —— `check.rs:1173-1187` vs `eval_import`（空名单不绑定任何名字）。静态层对坏程序报 E0014 误导修法。修：删掉空名单整模块导入分支。
+- **SR-048**｜`.wll.sig` 条目名解析过宽：`EXPORT` 后不要求分隔空白、名字收 Unicode 字母 —— `wlwl-types/src/sig.rs:184-196`。签名是契约，宽容解析掩盖拼写错误。修：要求边界空白；字符集收窄到标识符文法。
+
+### A6 标准库核心面
+
+- **SR-049**｜`WRITE_BYTES` 段注释档位漂移：写「16 MiB」，实际与规范 §2.2 都是 1 MiB —— `fs.rs:1218-1219` vs `:1135`。改回注释。
+- **SR-050**｜fs.rs SPEC 三段「附录 A 抄件尚未同步 ⇒ 守卫会红」的断言已过期（v1.0.4 已落表、守卫全绿）—— `fs.rs:120-138`。改写为指向 D-21（与 lib.rs D11-019 的「指针过期」教训同款）。
+- **SR-051**｜`WALK_DIR` / `MOVE` 跨设备回退的目录递归无深度闸 —— `fs.rs:720-832`、`:1033-1080`。`\\?\` 长路径下可构造万层嵌套 ⇒ 栈溢出 abort。**疑似**（需长路径前缀构造）。修：显式深度上限或迭代化；至少 §2 成文深度边界。
+- **SR-052**｜`PRINT` / `PRINT_ERR` 用 `println!`/`eprintln!`，stdout 写失败（管道关闭）会以 Rust panic 终止 —— `io.rs:49`、`:61`。**疑似**（行为依赖宿主环境）。修：改 `write!` + 显式失败策略并成文。
+
+### A7 文本/安全面
+
+- **SR-053**｜regex `PRIO_MAX=64` 截断后，leftmost-first 裁决键在 ≥65 层分支嵌套模式上塌缩，可能选错分支 —— `regex.rs:980`、`:1279-1302`、`:1070-1073`。**疑似**（静态推导完整，缺一条 ≥64 层嵌套交替的运行时用例定案）。修：prio 满后改双键裁决，或 PRIO_MAX 与 MAX_NEST(256) 联动；补契约。
+- **SR-054**｜`RE_SEARCH`/`RE_FIND_ALL`/`RE_REPLACE`/`RE_SPLIT` 对主串做两次 `Vec<char>` 收集 —— `regex.rs:2146-2303` 与 `:1641/1654`。修：`find`/`find_all` 改收 `&[char]`。
+
+### A8 系统面/扩展/CLI
+
+- **SR-055**｜扩展命名空间内重复成员名静默覆盖 —— `wlwl-ext/src/registry.rs:158-197`。命名空间重名报错、成员重名沉默，行为不对等。修：`insert` 返回 `Some` 时报契约错误。
+- **SR-056**｜LSP `read_frame` 按 `Content-Length` 无上限分配 —— `cli/src/lsp.rs:791-812`。畸形帧声明巨量长度 ⇒ abort 杀死 LSP。修：设帧上限（如 16 MiB）；`read_line` 限长。
+- **SR-057**｜LSP 在未 `shutdown` 时收到 `exit` 也返回成功退出码（LSP 规范要求非零）—— `cli/src/lsp.rs:127-134`、`:88-90`。
+- **SR-058**｜`PROCESS_RUN` 超时路径的 `taskkill` 经 PATH/CWD 解析 —— `process.rs:230-237`（机制本身是 §19.3 钦定，合规；仅解析面）。修：`%SystemRoot%\System32\taskkill.exe` 全限定。
+- **SR-059**｜扩展成员无载荷时的 `ERR` 载荷是字符串而非字典（std 全域 `{kind, op, reason}` 形状的孤例）—— `registry.rs:282-290`。修：统一为 `ERR([kind: "ExtensionError", …])`。
+
+---
+
+## 7 规范符合性总矩阵
+
+| 章节 | 结论 | 涉及发现 |
+|---|---|---|
+| 语言册 §1 词法 | ✅ 主体一致；2 处偏差（裸 CR、行号计数） | SR-005、SR-027 |
+| §2 类型与值 | ✅ 主体一致；`==` 对 ERR 的**值形状**偏差（令牌已对）；NaN 口径未成文 | SR-013、SR-029 |
+| §3 变量/作用域/单元格 | ❌ **P0**：闭包调用升级可变性 ⇒ E0024 失效 | **SR-001** |
+| §4 表达式 | ⚠ 累加器快路径类型放宽；CONCAT/INDEX 口径未登记 | SR-008、SR-032 |
+| §5 函数 | ⚠ strict_types 缺 INTEGER→FLOAT 放宽 | SR-010 |
+| §6 控制流 | ✅ 主体一致 | — |
+| §7 模式匹配 | ⚠ 字面量模式同型相等；字节串模式缺 | SR-012、SR-026 |
+| §8 错误模型 | ✅ 码表零新增零缺失、丢弃点矩阵 8 格齐备、§8.2 透明传播成立；⚠ 控制流族丢令牌、`==` 值形状、PANIC 校验、模块顶层 Return | SR-011、SR-013、SR-035、SR-037 |
+| §9 模块系统 | ✅ E0021/E0040/E0041 口径齐备；⚠ 空名单镜像不符、顶层 Return | SR-047、SR-035 |
+| §11 诊断 | ✅ schema 五元组、多诊断通道、退出码表逐条一致；`<runtime>:0:0` 退化已收敛且无残留可达路径；span ④ 在案待办与登记一致 | — |
+| §13–§15 OOP/行为类型/THIS | ✅ 协议状态机、七类逃逸边界、线性消费、SET_PROP 校验序逐条落地；⚠ 边缘（重复 init、注释陈旧、sig 解析宽） | SR-045、SR-046、SR-048 |
+| §16 OOP×并发 | ✅ 合规 | — |
+| §17 并发 | ⚠ 六项重点修复全落地（X-01/02/23/24、B-1、B-2）；**P0**：TRY_* 搁浅；⚠ 取消扫描缺、死锁检测盲区、AWAIT 过早放弃 | **SR-003**、SR-014、SR-015、SR-016 |
+| §18 复杂度 | ✅ X-04/X-12/X-15/X-25 收敛落地；❌ UNIQ 平方级（未登记） | **SR-018** |
+| §19 内存与资源 | ⚠ 热路径深拷贝、Rc 环、REPEAT abort | SR-031、SR-033、SR-034 |
+| 附录 A / G | ✅ 三方对拍逐成员一致（沿用收口批实测）；OOP 六条一致 | — |
+| 附录 H | ✅ 主体一致；⚠ 镜像 H.6 实现注自相矛盾 | SR-043 |
+| 标准库 §1–§8 | ✅ X-05/X-09/X-20/X-27/X-28/X-29/X-31 全落地、fs 26 员/句柄 RAII/json 深度闸合规；⚠ FORMAT 键序分叉未登记、UNIQ、注释漂移 | SR-017、SR-018、SR-049、SR-050 |
+| 标准库 §11–§13、§16、§22 | ✅ sanitize 幂等/mXSS 防线/实体全表、regex 线性时间（Thompson+Pike VM 无回溯）、encode 常数时间比较与 KDF 参数界、text 全对拍；⚠ SANITIZE_SCRIPT 字典键、regex PRIO 截断 | SR-019、SR-053 |
+| 标准库 §9/§10/§15/§17–§21/§23–§26 | ✅ B-2/B-6/W-36 落地、假时钟气泡、rand 播种、compress 炸弹护栏、process 不经 shell、sync/log/signal 全表对拍；⚠ 扩展 FFI/DLL 搜索面/LSP/成员重名 | SR-020、SR-021、SR-055–SR-059 |
+
+---
+
+## 8 性能优化机会汇总（非规范性，均为 P2）
+
+按预期收益排序：
+
+1. **SR-033**（变量读深拷贝 + 调用帧克隆）：`Array`/`String` 改 `Rc` 共享 + 写时复制 —— 字典已经这么做了（X-04 的哈希索引 + 插入序物化），数组/字符串未跟进。对「循环里读大数组」类程序是数量级收益。
+2. **SR-042**（调度热路径）：任务体 `Rc<Expr>` 共享（每次任务跑/切段 clone 整棵 AST 是并发程序最大常数）；`enqueue` 查重与三个全表扫改集合/堆。
+3. **SR-044**（check 展开指数路径）：记忆化 —— 当前是唯一可能「真挂死」的性能项。
+4. **SR-024**（stable_tree O(n²)）：自底向上哈希。
+5. **SR-022 / SR-054 / SR-031**：解析热路径分配、正则双次收集、REPEAT 超大分配 —— 小改动。
+6. 既有基准存档（`benches/baseline.txt` 14 段）纪律不变：任何优化沿用「确定性工作量计数 + 负向验证」体例，不用墙钟比值（D13-092）。
+
+## 9 健壮性加固清单（P2 中与「失败可见性」相关者）
+
+- 失败**不可见**类：SR-031（REPEAT abort）、SR-051（目录递归栈溢出）、SR-056（LSP 巨量分配 abort）、SR-006（解析栈溢出）—— 四条都是「进程死、无诊断」，与 §11 的失败可见纪律相悖；统一走「标定上限 + 既有诊断码」。
+- panic 类：SR-002（已列 P0）、SR-052（println! 管道 panic）。
+- 搁浅/丢失类：SR-003（已列 P0）、SR-039（取消残留登记）、SR-040（取消不继承）。
+
+---
+
+## 10 防误报边界与「应登记而未登记」清单
+
+- **X-01…X-31 全表核对结论**：31 条登记的收敛代码全部在位（X-04 哈希索引、X-12 快路径、X-13 累加器侧、X-15 相等走索引、X-25 CellStr、X-26 重复键折叠、X-27 SUB 越界、X-28 零方差、X-29 PATH_JOIN 保留根、X-30 字节串 `${}`、X-31 OK(x)……逐条见各路「已核实合规要点」）。
+- **在案待办核对**：E0103 span ④（函数体作用域结束按调用点报告）与登记一致，不计缺陷；v0.12.0 P0③（宿主挂起点 E0014）已闭合（D-22/W-10）；P0④（span 退化）已收敛（R-3/F1 落地）。
+- **本轮新挖出的「实现与规范不一致、且未按一致性册 §5.4 体例登记」的差异**（按 §5.2 第 3 条，这些**必须**走登记或收敛，不能悬置）：
+  1. **SR-018**（UNIQ 平方级 vs §5.3 硬条款）—— 优先级最高，因为它挂在**规范性**复杂度条款下。
+  2. **SR-017**（成员 FORMAT 键序与全局内建分叉）—— §4 明文「同一个函数」。
+  3. **SR-013**（`==`/`!=` 的 ERR 值形状）—— §2.4 两处明文。
+  4. **SR-032**（CONCAT 字符串臂 / INDEX 字节坐标）—— 是否属「保留的兼容行为」需裁决后登记。
+  5. **SR-037**（PANIC 实参不校验）与 **SR-035**（模块顶层吞 Return）—— 需一次口径裁决再定「修」或「登记」。
+  6. **SR-025**（尾逗号接受面）与 **SR-026**（字节串模式）—— 接受面超出附录 A.2，按 §0.4 口径属「过松」，登记为宽容扩展或收紧。
+- **登记读数的轻微漂移（非行为缺陷）**：X-03 登记写「契约测试 27 例」，`e0103_contract.rs` 现为 26 个 case —— 建议随下一轮登记更新顺手订正。
+
+---
+
+## 11 处置建议（三批；均需业主裁决后动工）
+
+> v0.12.1 已正式发版 ⇒ 本报告的发现**不构成对已发版的追改**；按仓库体例进下一轮（v0.12.2 或补丁轮次）。tag 不打（留给发版）。
+
+### 批次一 · 建议本轮修（P0 全部 + 低成本高价值 P1）
+
+| 项 | 工作量 | 说明 |
+|---|---|---|
+| SR-002 | 2 行 + 1 契约 | div/mod 溢出 |
+| SR-003 | 2 行 + 1 契约 | TRY_* 唤醒 |
+| SR-001 | 删 1 个循环 + 1 契约 | 闭包升级（⚠ 删除前跑全量确认无测试依赖旧行为） |
+| SR-008 | 小 | Cell 快路径类型对齐 |
+| SR-012 | 小 | 字面量模式改 values_equal |
+| SR-019 | 小 | SANITIZE_SCRIPT 非 STRING 键序列化 |
+| SR-020 | 1 行 | FFI 截断 |
+| SR-004 / SR-005 / SR-007 | 小 | formatter 插值 / CR / 插值 span |
+| SR-036 / SR-038 / SR-046 / SR-049 / SR-050 / SR-059 | 纯注释/文案 | 零行为改动，可随手带 |
+
+### 批次二 · 登记或口径裁决（§10 清单的 6 条）
+
+按一致性册 §5.4 体例逐条登记（或收敛）；SR-018 建议给收敛路线，SR-017 建议直接修（io.rs 已有先例）。
+
+### 批次三 · 单独立项
+
+- SR-006（解析/词法/formatter 深度标定 —— 照 eval 侧「标定 + 保守取值」流程）
+- SR-014 / SR-015 / SR-016（并发语义三条：取消扫描、死锁检测盲区、AWAIT 口径 —— 各需契约夹具）
+- SR-033 / SR-042 / SR-024（表示层 Rc 化 —— 三条同根「表示与语义分离」，建议一个 ADR 一批做）
+- SR-044（check 记忆化）、SR-051（fs 深度闸）、SR-056（LSP 帧上限）、SR-053（regex PRIO 定案用例）
+- **规范侧**：SR-043（镜像 H.6 实现注订正 —— 同步规范仓源册，实现仓抄件随 `build_spec_reference.py` 重建）
+
+### 测试盲区（本轮发现暴露的守卫缺口，修时顺带补）
+
+1. 「调用函数后再 `SET` 不可变绑定」—— SR-001 正是从这个盲区漏进来的。
+2. TRY_* 与停泊对端并存的契约 —— SR-003 同。
+3. formatter 插值字符串 fixtures —— SR-004 同。
+4. 字符串内部裸 CR —— SR-005 同。
+5. ≥64 层嵌套交替的正则用例 —— SR-053 定案所需。
+6. 字面量模式跨型相等（`MATCH(1.0, [[1, …]])`）—— SR-012 同。
+7. 控制流构造携带未消费令牌的形态 —— SR-011 同。
+
+---
+
+## 12 附录 · 与仓库既有结论的衔接
+
+- 本报告不重复 v0.12.0 审计（已归档 [`../history/wlwl-v0.12.0-release-audit-20261026.md`](../history/wlwl-v0.12.0-release-audit-20261026.md)）的 22 条事实；其 P0①–④ 与 R-1…R-8 修复批次经本轮抽查**全部确认在位**。
+- 本报告与收口批门禁读数（run #341 三平台全绿、13 道门禁）不冲突 —— 本轮发现全部是**全量测试与三平台 CI 都覆盖不到的语义角落**（SR-001 的形态现有测试恰好绕开、SR-002/003 无对应用例、其余多为边界与登记缺口）。
+- 行号以 HEAD = `b3bfad6` 的工作树为准。
