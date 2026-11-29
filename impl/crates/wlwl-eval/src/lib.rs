@@ -5996,20 +5996,6 @@ fn channel_send_yield(
     }
 }
 
-/// Helper: re-enqueue any task that was woken by the most recent
-/// channel state change (SEND freed a recv slot, RECV freed a send
-/// slot, CLOSE woke all parked recvs). The caller invokes this after
-/// a successful send / recv / close so the woken task gets another
-/// turn in the scheduler loop.
-fn channel_reenqueue_woken(
-    ev: &mut Evaluator,
-    woken: impl IntoIterator<Item = crate::runtime::TaskId>,
-) {
-    for tid in woken {
-        ev.scheduler.enqueue(tid);
-    }
-}
-
 /// [v0.7 Phase D-C / v0.9 Step 4] `CHANNEL_SEND(ch, v)` — push `v`
 /// onto the channel buffer (or hand off directly to a parked
 /// receiver on a sync channel). When the buffer is full the calling
@@ -6351,8 +6337,13 @@ fn builtin_channel_try_send(ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<
     let (_, slot) = resolve_channel_handle(ev, &args[0], &diag_span, "CHANNEL_TRY_SEND")?;
     match ev.scheduler.channels[slot].try_send(value) {
         TryResult::Ok(()) => {
-            let woken = ev.scheduler.channels[slot].pop_receiver_waiter();
-            channel_reenqueue_woken(ev, woken);
+            // [SR-003] Wake the popped peer via `wake_channel_op_waiter`
+            // (Suspended → Pending + enqueue), same as CHANNEL_SEND's
+            // success arm. A bare `enqueue` leaves the task Suspended
+            // and `begin_run` refuses to run it ([X-24] trap).
+            if let Some(tid) = ev.scheduler.channels[slot].pop_receiver_waiter() {
+                ev.scheduler.wake_channel_op_waiter(tid);
+            }
             Ok(Outcome::normal(Value::Boolean(true)))
         }
         TryResult::Closed => Err(ev.diag(
@@ -6386,8 +6377,13 @@ fn builtin_channel_try_recv(ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<
     let (_, slot) = resolve_channel_handle(ev, &args[0], &diag_span, "CHANNEL_TRY_RECV")?;
     match ev.scheduler.channels[slot].try_recv() {
         TryResult::Ok(v) => {
-            let woken = ev.scheduler.channels[slot].pop_sender_waiter();
-            channel_reenqueue_woken(ev, woken);
+            // [SR-003] Wake the popped peer via `wake_channel_op_waiter`
+            // (Suspended → Pending + enqueue), same as CHANNEL_RECV's
+            // success arm. A bare `enqueue` leaves the task Suspended
+            // and `begin_run` refuses to run it ([X-24] trap).
+            if let Some(tid) = ev.scheduler.channels[slot].pop_sender_waiter() {
+                ev.scheduler.wake_channel_op_waiter(tid);
+            }
             Ok(Outcome::normal(v))
         }
         TryResult::Closed => {
@@ -7221,6 +7217,15 @@ fn builtin_div(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
                 "division by zero".into(),
             ));
         }
+        // [SR-002] i64::MIN / -1 would panic (overflow, not truncation);
+        // report E0035 with the same wording family as `+` / `-` / `*`.
+        if *i1 == i64::MIN && *i2 == -1 {
+            return Err(builtin_error(
+                ErrorCode::E0035,
+                "/",
+                format!("integer overflow in `/`: {} / {} exceeds i64 range", i1, i2),
+            ));
+        }
         // Rust's i64 `/` already does truncation toward zero
         // (matches spec §9.5 row 1: `/(7, 2) = 3`, `/(-7, 2) = -3`).
         return Ok(Outcome::normal(Value::Integer(i1 / i2)));
@@ -7260,6 +7265,15 @@ fn builtin_mod(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
                 ErrorCode::E1003,
                 "%",
                 "modulo by zero".into(),
+            ));
+        }
+        // [SR-002] i64::MIN % -1 would panic (overflow); report E0035
+        // with the same wording family as `+` / `-` / `*`.
+        if *i1 == i64::MIN && *i2 == -1 {
+            return Err(builtin_error(
+                ErrorCode::E0035,
+                "%",
+                format!("integer overflow in `%`: {} % {} exceeds i64 range", i1, i2),
             ));
         }
         // Rust's i64 `%` implements `a - (a / b) * b` with sign

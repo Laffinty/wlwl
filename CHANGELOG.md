@@ -1,4 +1,4 @@
-## [Unreleased] — 静态审计处置批（SR-001 修复）
+## [Unreleased] — 静态审计处置批（P0 三条全清：SR-001 / SR-002 / SR-003）
 
 > ⚠ 本段是**未发布**的修复批（版本号未定；发版时由业主定版号并同步
 > `impl/Cargo.toml`，本段届时改名）。输入 = 静态审计报告
@@ -67,7 +67,61 @@
 | 新契约 `closure_mutability_contract` | **15 passed / 0 failed**（含 common 自检 9） |
 | 动态复现脚本（修复后重建二进制） | 4/4 符合预期（两个原缺陷形态报 `E0024`，两个对照不变） |
 | `cargo test -p wlwl-cli --test examples` | **3 passed / 0 failed** |
-| `cargo test --locked --all-targets --no-fail-fast`（改写后全量，2026-11-30） | **138 个 target · 3506 passed / 9 failed**；失败 target 仅 2 个且**全部环境性**（wlwl-error 5 + `stdlib_appendix_a_sync` 4 —— 两守卫刻意不回落、要求规范仓检出，CI 的 spec checkout 已覆盖）⇒ **真失败 0**（对比修复前基线 3490 passed：+16 = 新契约 6 + 内嵌翻转/拆分净增） |
+| `cargo test --locked --all-targets --no-fail-fast`（SR-001 批全量，2026-11-30） | **138 个 target · 3506 passed / 9 failed**；失败 target 仅 2 个且**全部环境性**（wlwl-error 5 + `stdlib_appendix_a_sync` 4 —— 两守卫刻意不回落、要求规范仓检出，CI 的 spec checkout 已覆盖）⇒ **真失败 0**（对比修复前基线 3490 passed：+16 = 新契约 6 + 内嵌翻转/拆分净增） |
+
+### 五、修复：`/` 与 `%` 的 `i64::MIN ÷ -1` 整数溢出 panic（SR-002）
+
+**缺陷**（静态 + 动态双证）：`builtin_div` / `builtin_mod` 只挡除零，`/(i64::MIN, -1)`
+与 `%` 同型直接触发 Rust 整数溢出 panic（**exit 101、零诊断**；debug/release 均崩，
+除法溢出不受 overflow-checks 影响）。同族 `+`/`-`/`*`/`NEG` 都有 checked 判定报
+`E0035`，唯这两处缺。
+
+**修复**：两处各加 `i1 == i64::MIN && i2 == -1` 守卫 ⇒ `E0035`，消息与
+`+`/`-`/`*` 的 checked 分支**逐字同款**（仅换算符名）：
+`integer overflow in ` / `: … exceeds i64 range`。除零 `E1003`、截断语义
+（`/(-7,2)`=-3 等）一字未动。
+
+**契约**：`impl/crates/wlwl-eval/tests/arithmetic_overflow_contract.rs`（**9 例**）：
+溢出 2 + 截断基线 3 + 除零 2 + `INT` 取值自证 1 + `+` 溢出一致性 1
+（tests/ 此前**没有** `/`/`%` 的溢出测试，也没有 `+` 溢出契约——本文件补齐）。
+**负向验证**（`git archive 6017344` 独立构建实跑）：修复前 `/`/`%` 溢出在
+`lib.rs:7226/7267` panic（CLI 层包成 `E0100` + exit 101、零 `E0035`）⇒ 恰好
+溢出两例红，其余全绿。
+
+### 六、修复：`CHANNEL_TRY_SEND/TRY_RECV` 唤醒停泊对端走裸 enqueue ⇒ 永久搁浅（SR-003）
+
+**缺陷**（静态 + 动态双证）：TRY 成功臂 `pop_*_waiter()` 摘出对端后只
+`enqueue` 不转任务状态 ⇒ 对端仍 `Suspended` ⇒ `begin_run` 拒跑 ⇒ 任务被弹出
+运行队列后被跳过 —— **既不在等待名单、也不在就绪态、再无唤醒路径可达**
+（X-24 修 pop_scope 时记录过同款陷阱，SEND/RECV/CLOSE 三条路径都改了，
+**TRY 两条漏改**）。实测（6017344 构建）：停泊接收方 + 主线 TRY_SEND ⇒
+`TRUE` 后 `E0053`（no peer）、exit 1、值滞留 buf。
+
+**修复**：两臂改走 `Scheduler::wake_channel_op_waiter(tid)`（与 SEND/RECV
+同款，Suspended → Pending + 入队）；`channel_reenqueue_woken` 因此成为死代码，
+连同 doc 注释一并删除（clippy `-D warnings` 会拦）。⚠ 顺带记录的可测面事实：
+TRY_SEND **不走** `try_pair_send`（SEND 有 pair-first）⇒ 同步通道（cap 0）上
+有停泊接收者时 TRY_SEND 恒 `FALSE` ⇒ 本修复的可触达面 = 「缓冲通道 + 停泊
+对端 + buf 有空位/有货」组合（契约按此设计）。
+
+**契约**：`impl/crates/wlwl-eval/tests/channel_try_wakeup_contract.rs`（**5 例**）：
+①TRY_SEND 唤醒停泊接收方（cell==99）②TRY_RECV 唤醒停泊发送方（再 RECV==2）
+③④WouldBlock 对照（FALSE 语义不动）⑤closed ⇒ `E0054`（tests/ 此前无「直接
+TRY 一个 closed 通道」的契约）。⚠ **形态学约束**（契约头注释成文）：通道唤醒的
+恢复粒度是**任务体从段首整体重执行** ⇒ 对端任务体只许含目标通道操作（两级
+sync 握手形态在修复树上同样再停泊，不可用作判据）；单层 gate 即可证明停泊。
+**负向验证**（6017344 导出构建实跑）：恰好例 ①② 红（`got E0053`），其余全绿。
+
+### 七、门禁汇总（2026-11-30，P0 三条修毕）
+
+| 门禁 | 读数 |
+|---|---|
+| `cargo fmt --all -- --check` | **0 diff** |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | **0 error** |
+| 新契约 `arithmetic_overflow_contract` / `channel_try_wakeup_contract` | **18/18 · 14/14 绿**（含 common 自检） |
+| `cargo test --locked -p wlwl-eval --lib`（A 修后单跑） | **921 passed / 0 failed** |
+| 动态复现（修复后二进制） | `/(INT(-2^63.0),-1)` 与 `%` 同型 ⇒ `E0035` / exit 1（修前 panic/101）；TRY 搁浅形态 ⇒ TRUE→值→exit 0（修前 E0053） |
+| `cargo test --locked --all-targets --no-fail-fast`（P0 三条修毕全量，2026-11-30） | **140 个 target · 3538 passed / 9 failed**；失败 target 仅 2 个且**全部环境性**（wlwl-error 5 + `stdlib_appendix_a_sync` 4，两守卫刻意要求规范仓检出，CI 已覆盖）⇒ **真失败 0**（+2 target = 本批两份新契约；对比 SR-001 批的 3506：+32 = 两契约 14 例 + common 自检） |
 
 ## [v0.12.1] — 2026-11-01（**正式版** · 第三方独立审计落地批 · **五处行为破坏性变更**）
 
