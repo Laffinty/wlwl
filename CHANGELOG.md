@@ -1,3 +1,74 @@
+## [Unreleased] — 静态审计处置批（SR-001 修复）
+
+> ⚠ 本段是**未发布**的修复批（版本号未定；发版时由业主定版号并同步
+> `impl/Cargo.toml`，本段届时改名）。输入 = 静态审计报告
+> [`docs/plan/wlwl-v0.12.1-static-review-20261128.md`](docs/plan/wlwl-v0.12.1-static-review-20261128.md)
+> 的 **SR-001**（P0）。
+
+### 一、修复：移除闭包/任务体的「捕获单元格升级」，恢复 §3.3 可变性语义
+
+**缺陷**（静态读码 + 动态复现双证）：`invoke_closure`（Value::Closure 的唯一执行
+漏斗）在**每次调用**时把捕获环境**全部单元格**升级为可变，且标志写在**共享的
+`Rc` cell** 上 ⇒ 调用**任意**函数后，调用方作用域的**全部不可变绑定**变可写、
+`SET` 不再报 `E0024`。核实发现升级点共**两处**（第二处在 `run_task_segments`
+首跑分支——分段任务体不经漏斗，自带一份同款升级）。
+
+**对照**：v1.0.4 语言册 §3.3（可变性「一经设定不再改变」）与一致性册 X-13 的
+登记读数（「可变性建绑定时定、永不变」）正面冲突；`wlwl-value` 的文档注释明写
+该规则「removed from v0.6（deemed too magical）」——eval 侧两处是**残留副本**。
+
+**动态复现（修复前，debug 二进制实测）**：
+
+| 用例 | 规范期望（§3.3/§3.4） | 修复前实测 |
+|---|---|---|
+| `LET(x,1); LET(f,FUN((),x)); LET(_,f()); SET(x,2)` | `E0024` / exit 1 | **打印 `2` / exit 0** |
+| SPAWN 任务体同型（`SET` 捕获不可变绑定） | `E0024` / exit 1 | **打印 `2` / exit 0** |
+| 不经调用直接 `SET`（对照） | `E0024` / exit 1 | `E0024` ✓（判据在位） |
+| `LET MUT` 捕获 + 闭包 `SET`（对照） | 成功 | 成功 ✓ |
+
+**修复**：删除两处升级循环（`invoke_closure` + `run_task_segments`），`SET` 的
+判据路径（`set_cell_value_with_token` ⇒ immutable ⇒ `E0024`）一字未动。
+
+### 二、破坏性申报（一致性册 §3.2：发布说明必须显式列出）
+
+依赖此缺陷的代码（函数体/任务体内 `SET` 一个**不可变**的外层绑定）从此报
+`E0024` —— **按规范本就该报** ⇒ 迁移写法 = 把该绑定改 `LET MUT`。
+**零新增诊断码 · 零消息文本变更 · 不留兼容开关**（与 v0.12.1 的口径一致）。
+
+**波及面（全仓扫查 + 全量测试实证，逐个改写）**：
+
+| 文件 | 改动 |
+|---|---|
+| `impl/examples/phase2_demo.wll` | `total` / `i` 改 `LET MUT`（输出不变，examples 契约 3/0 绿） |
+| `wlwl-eval` 内嵌 `c7_child_set_on_captured_let_upgrades_like_single_task` | 翻转 → `c7_child_set_on_captured_immutable_let_is_e0024`（期望 `E0024`） |
+| `wlwl-eval` 内嵌 `p4_a2_mutable_upgrade_persists_after_closure_returns` | 翻转拆两条 → `p4_a2_captured_let_set_is_e0024_during_call` + `p4_a2_no_upgrade_persists_after_closure_returns`（均期望 `E0024`） |
+| `wlwl-eval` 内嵌 `p4_a2_let_set_read_roundtrip` | fixture 改 `LET MUT`（意图不变） |
+| `wlwl-eval` 内嵌 control-flow / for / while / b5 / b6 / c8 共 **12 个 fixture** | 累加器绑定改 `LET MUT`（意图与断言逐字不变） |
+| `impl/crates/wlwl-eval/tests/x24_scope_exit_child_lifetime_contract.rs` | `x24_d` 的 `h` 改 `LET MUT`（断言 `E0054` 逐字不变） |
+| **R1 标准库（wl/std/*.wll）/ probe 夹具 / skill 示例** | **零改动**（本就全 `LET MUT`） |
+
+### 三、新契约
+
+`impl/crates/wlwl-eval/tests/closure_mutability_contract.rs`（**6 例**）：
+①调用过闭包后顶层 `SET` ⇒ `E0024`（SR-001 原复现——修复前现有测试全不覆盖
+此形态，缺陷正从这条盲区漏进来）②任务体 ⇒ `E0024` ③经 StdHost 回调通道
+（`MAP` 的 `f`，走漏斗）⇒ `E0024` ④`LET MUT` 捕获照常共享（对照）⑤闭包本地
+`LET MUT` ⇒ 正常 ⑥具名递归（只读捕获）不受影响。
+**负向验证**：把升级循环加回去（stash 复原缺陷形态）⇒ 例 ①②③ **恰好三条必红**
+（实测 12 passed / 3 failed），复原后契约复跑 15/0 绿。
+
+### 四、门禁（实测，2026-11-29/30）
+
+| 门禁 | 读数 |
+|---|---|
+| `cargo fmt --all -- --check` | **0 diff** |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | **0 error** |
+| `cargo test -p wlwl-eval --lib`（fixture 改写后单独复跑） | **921 passed / 0 failed** |
+| 新契约 `closure_mutability_contract` | **15 passed / 0 failed**（含 common 自检 9） |
+| 动态复现脚本（修复后重建二进制） | 4/4 符合预期（两个原缺陷形态报 `E0024`，两个对照不变） |
+| `cargo test -p wlwl-cli --test examples` | **3 passed / 0 failed** |
+| `cargo test --locked --all-targets --no-fail-fast`（改写后全量，2026-11-30） | **138 个 target · 3506 passed / 9 failed**；失败 target 仅 2 个且**全部环境性**（wlwl-error 5 + `stdlib_appendix_a_sync` 4 —— 两守卫刻意不回落、要求规范仓检出，CI 的 spec checkout 已覆盖）⇒ **真失败 0**（对比修复前基线 3490 passed：+16 = 新契约 6 + 内嵌翻转/拆分净增） |
+
 ## [v0.12.1] — 2026-11-01（**正式版** · 第三方独立审计落地批 · **五处行为破坏性变更**）
 
 > ⚠ **本段是 `v0.12.1` 的正式版发布说明**（先前四个 `v0.12.1_rc*` 是同一版本线的

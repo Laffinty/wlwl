@@ -11507,21 +11507,11 @@ impl Evaluator {
             Some(re) => re,
             None => {
                 // First run: build [captured, caller, task_frame].
-                // We also apply the same E-CloCap upgrade as
-                // `invoke_closure` (plan §5.5): every cell in the
-                // captured scopes becomes MUT so a `SET` against a
-                // captured `LET` binding from inside the task body
-                // (or any sibling that shares the same lexical LET)
-                // succeeds. The upgrade mutates the Cell (an
-                // Rc<RefCell<Binding>>) so the change is also visible
-                // from the parent's scope — exactly what
-                // `c7_child_set_on_captured_let_upgrades_like_single_task`
-                // relies on.
-                for scope in &captured_env.scopes {
-                    for cell in scope.values() {
-                        cell.borrow_mut().mutable = true;
-                    }
-                }
+                // [v1.0.4 §3.3 / SR-001 修复 2026-11-29] 此处同样**没有**
+                // E-CloCap 升级循环（与 `invoke_closure` 同口径移除）：
+                // 可变性建绑定时定、永不变 ⇒ 任务体里对不可变捕获的
+                // `SET` 与单任务闭包完全一致地报 `E0024`；跨任务不发明
+                // 新可见性规则。`LET MUT` 捕获照常共享（c7_let_mut 两例）。
                 let mut ns: Vec<HashMap<String, Cell>> = captured_env.scopes.clone();
                 ns.extend(saved_caller_scopes.iter().cloned());
                 ns.push(HashMap::new()); // task_frame (persistent LETs)
@@ -12175,10 +12165,10 @@ impl Evaluator {
     //   * cell not found        -> E0020 (undefined name; reuses the
     //     "did you mean?" suggestion in `undefined_name`)
     //
-    // This implements the spec rule "未被子作用域捕获的 cell,子作用域
-    // SET -> E0024": cells are created IMMUTABLE by `LET` and only
-    // upgraded to MUTABLE by E-CloCap when a closure captures them
-    // (see `invoke_closure`).
+    // This implements the v1.0.4 §3.3/§3.4 rule: cells are created
+    // IMMUTABLE by `LET` and **stay** that way — there is no
+    // closure-capture upgrade (removed 2026-11-29, SR-001); `SET`
+    // against an immutable cell is `E0024` wherever it appears.
     fn eval_set(&mut self, args: &[Expr], span: &Span) -> WlwlResult<Outcome> {
         if args.len() != 2 {
             return Err(self.diag(
@@ -12529,19 +12519,13 @@ impl Evaluator {
         // eventually bound) is reachable through the caller.
         let caller_scopes = std::mem::take(&mut self.env.scopes);
         let captured_scopes = captured_env.scopes;
-        // [v0.4 spec Sec. 6.4 / 附录 E.4.6 E-CloCap] Upgrade every cell
-        // in the captured environment to MUTABLE. After this point,
-        // any `SET` against these cells from inside the closure body
-        // (or from any sibling that shares the same lexical `LET`)
-        // succeeds; any `SET` against an un-captured binding raises
-        // E0024. We do this BEFORE installing the scopes so a `SET`
-        // in the body -- including in the param-binding loop -- sees
-        // the upgraded cells.
-        for scope in &captured_scopes {
-            for cell in scope.values() {
-                cell.borrow_mut().mutable = true;
-            }
-        }
+        // [v1.0.4 §3.3 / SR-001 修复 2026-11-29] 此处**没有** E-CloCap
+        // 升级循环：可变性**建绑定时定、永不变**（LET ⇒ immutable，
+        // LET MUT ⇒ mutable），闭包捕获**不改变**它。函数体内的 `SET`
+        // 只能命中 `LET MUT` 捕获；对不可变捕获（含未捕获的 caller
+        // 回落）一律 `E0024`。v0.4/v0.6 时代的「首调升级」在这里被
+        // 判为违背 §3.3 并移除（值层 wlwl-value 的同名规则更早已删，
+        // 见其 `set_local_mut` 文档）—— 切勿重新引入。
         // New scope stack: [captured lexical scopes, caller scopes, fresh param scope]
         let mut new_scopes = captured_scopes;
         new_scopes.extend(caller_scopes.iter().cloned());
@@ -15770,34 +15754,28 @@ mod tests {
     }
 
     // ────────────────────────────────────────────────────────────
-    // [v0.7 Phase C7] cross-task cell-upgrade regression (plan §5.5)
+    // [v0.7 Phase C7 → v1.0.4 §3.3/§3.4] cross-task mutability (plan §5.5)
     //
     // "跨 task 共享 cell 时,如果 cell 由 LET 创建(不可变),子 task
     // 试图 SET 会得到 E0024。如果 cell 由 LET MUT 创建,行为与
-    // 单 task 一致。不引入新可见性规则,完全沿用 v0.6 §3.3/§3.4。"
+    // 单 task 一致。不引入新可见性规则。"
     //
-    // C7 evaluation (plan §4.4 "E0024 复用,待评估"): stays on
-    // **E0024**. §5.5 forbids new visibility rules, so the
-    // cross-task SET failure is the same E0024 the single-task path
-    // raises. E0057 was REMOVED in v0.9 Step 6 (ADR-0018); there
-    // is no native-code trigger site for it in v0.9. The unified
-    // E0024 path is the canonical surface.
-    //
-    // E-CloCap note: invoke_closure upgrades EVERY cell in the
-    // callee's captured env to MUTABLE (v0.6 §6.4), including
-    // cells the child body only reads. That is existing §3.4
-    // behaviour and is intentionally unchanged across SPAWN.
+    // 该口径与 v1.0.4 语言册 §3.3/§3.4、一致性册 X-13 的登记读数
+    // （「可变性建绑定时定、永不变」）逐字一致 ⇒ 本批（SR-001 修复，
+    // 2026-11-29）移除了 E-CloCap 升级循环（`invoke_closure` 与
+    // `run_task_segments` 两处）⇒ 跨任务与单任务走**同一条** E0024
+    // 路径，不再有任何例外。E0057 已在 v0.9 Step 6 移除（ADR-0018），
+    // 统一的 E0024 是唯一规范面。
     // ────────────────────────────────────────────────────────────
 
     #[test]
-    fn c7_child_set_on_captured_let_upgrades_like_single_task() {
-        // Parent LET(x); child closure captures x and SETs it.
-        // E-CloCap fires at the child invoke (same as a single-task
-        // nested call), so the SET succeeds and the mutation is
-        // visible to the parent through the shared cell.
+    fn c7_child_set_on_captured_immutable_let_is_e0024() {
+        // Parent LET(x)（不可变）; child closure captures x and SETs it.
+        // 与单任务嵌套调用完全同口径：E0024（v1.0.4 §3.3/§3.4）。
         let src = "SCOPE(FUN(() , LET(x, 1); LET(h, SPAWN(FUN(() , SET(x, 2)))); AWAIT(h); x));";
-        let v = run(src).expect("captured-LET SET from child should upgrade and succeed");
-        assert_eq!(v, Value::Integer(2));
+        let err =
+            run(src).expect_err("SET on a captured immutable LET must stay E0024 across SPAWN");
+        assert_eq!(err.diagnostic().code, ErrorCode::E0024);
     }
 
     #[test]
@@ -15834,17 +15812,17 @@ mod tests {
     fn c7_set_on_uncaptured_let_stays_e0024_across_spawn() {
         // Plan §5.5 "不引入新可见性规则": a LET cell that is NOT in
         // the child closure's captured env stays IMMUTABLE across
-        // SPAWN. E-CloCap only upgrades captured_env cells (v0.6
-        // §6.4), so a name resolved via caller-scope fallthrough
+        // SPAWN. A name resolved via caller-scope fallthrough
         // (late-bound: the child closure is defined BEFORE the LET)
-        // is never upgraded and SET is E0024 — same code as
-        // single-task, not E0057.
+        // is E0024 — same code as single-task, not E0057.
         //
-        // Contrast c7_child_set_on_captured_let_upgrades_like_single_task:
-        // inline `FUN` clones the whole current env (§3.4 cell
-        // references), so `x` is already in captured_env and gets
-        // upgraded. That is existing E-CloCap behaviour, not a new
-        // task-boundary rule.
+        // Contrast c7_child_set_on_captured_immutable_let_is_e0024:
+        // there the child's `SET(x, …)` targets a cell that IS in the
+        // captured env — and it still fails with E0024, because
+        // mutability is fixed at binding time (v1.0.4 §3.3; E-CloCap
+        // upgrade removed 2026-11-29, SR-001). The late-bound shape
+        // here fails for the additional reason that `late` never even
+        // reaches captured_env. Two different lookup paths, one rule.
         let src = r#"
             SCOPE(FUN(() ,
                 LET(f, FUN(() , SET(late, 2)));
@@ -15915,7 +15893,7 @@ mod tests {
         // parent scope; both writes land on one cell.
         let src = r#"
             SCOPE(FUN(() ,
-                LET(s, "init");
+                LET MUT(s, "init");
                 LET(set, FUN((x), SET(s, x)));
                 LET(a, SPAWN(FUN(() , set("from-a"))));
                 AWAIT(a);
@@ -15935,7 +15913,7 @@ mod tests {
         // parent getter observes the write after AWAIT.
         let src = r#"
             SCOPE(FUN(() ,
-                LET(s, "init");
+                LET MUT(s, "init");
                 LET(get, FUN((), s));
                 LET(set, FUN((x), SET(s, x)));
                 LET(h, SPAWN(FUN(() , set("updated"))));
@@ -15968,7 +15946,9 @@ mod tests {
     #[test]
     fn c8_spawned_recursive_closure_shares_cell() {
         // Recursive stepper built in the parent, run in the child —
-        // same E-CloCap + shared-cell rules as single-task recursion.
+        // same shared-cell + mutability rules as single-task
+        // recursion (v1.0.4 §3.3: no capture upgrade; these are
+        // `LET MUT` bindings).
         let src = r#"
             SCOPE(FUN(() ,
                 LET MUT(i, 0);
@@ -17998,13 +17978,14 @@ mod tests {
     #[test]
     fn control_while_sum() {
         // Sum 1..10 with a while loop. Accumulation goes through a
-        // closure capturing the `total`/`i` cells (spec §6.4: SET is
-        // only legal on captured bindings; a loop-body LET now shadows
-        // per §6.6, Phase I1).
+        // closure capturing the `total`/`i` cells: v1.0.4 §3.3 —
+        // mutability is fixed at binding time and closures do NOT
+        // upgrade captured cells ⇒ the accumulators are `LET MUT`
+        // (a loop-body LET now shadows per §6.6, Phase I1).
         let src = r#"
             LET(main, FUN((),
-                (LET(total, 0);
-                 LET(i, 1);
+                (LET MUT(total, 0);
+                 LET MUT(i, 1);
                  LET(add, FUN((v), (SET(total, +(total, v)); total)));
                  LET(inc, FUN((), SET(i, +(i, 1))));
                  WHILE(<(i, 11), (add(i); inc()));
@@ -18020,7 +18001,7 @@ mod tests {
         // Sum 1..5 using FOR, accumulating via a captured cell.
         let src = r#"
             LET(main, FUN((),
-                (LET(total, 0);
+                (LET MUT(total, 0);
                  LET(add, FUN((v), (SET(total, +(total, v)); total)));
                  FOR(i, [1, 2, 3, 4, 5], add(i));
                  total)
@@ -18035,7 +18016,7 @@ mod tests {
         // Break out of a FOR loop early.
         let src = r#"
             LET(main, FUN((),
-                (LET(total, 0);
+                (LET MUT(total, 0);
                  LET(add, FUN((v), (SET(total, +(total, v)); total)));
                  FOR(i, [1, 2, 3, 4, 5],
                      IF(==(i, 3),
@@ -18055,7 +18036,7 @@ mod tests {
         // CONTINUE skips the rest of the body.
         let src = r#"
             LET(main, FUN((),
-                (LET(total, 0);
+                (LET MUT(total, 0);
                  LET(add, FUN((v), (SET(total, +(total, v)); total)));
                  FOR(i, [1, 2, 3, 4, 5],
                      IF(==(i, 3),
@@ -18175,21 +18156,22 @@ mod tests {
 
     // ---- P4-A2: closure cell semantics + SET ----
     //
-    // spec v0.4 搂6.4 / 附录 E.4.6:
-    //   * `LET` creates an IMMUTABLE cell in the current scope.
-    //   * When a closure captures the cell (E-CloCap, fired at
-    //     closure call time), the cell is upgraded to MUTABLE.
+    // v1.0.4 §3.3/§3.4 (E-CloCap removed 2026-11-29, SR-001):
+    //   * `LET` creates an IMMUTABLE cell; `LET MUT` a mutable one —
+    //     and the flag never changes, not even when a closure
+    //     captures the cell.
     //   * `SET(target, value)` looks up the cell: mutable -> write;
     //     IMMUTABLE -> E0024; not found -> E0020.
 
     /// Classic counter pattern: closure mutates a captured variable
     /// and the mutation is visible to subsequent calls and to other
-    /// closures that share the same cell.
+    /// closures that share the same cell. The accumulator is declared
+    /// `LET MUT` per v1.0.4 §3.3 (mutability is fixed at binding time).
     #[test]
     fn p4_a2_closure_counter() {
         let src = r#"
             LET(make_counter, FUN((),
-                LET(count, 0);
+                LET MUT(count, 0);
                 FUN((),
                     SET(count, +(count, 1));
                     count
@@ -18208,7 +18190,7 @@ mod tests {
     #[test]
     fn p4_a2_closure_shared_cell() {
         let src = r#"
-            LET(s, "init");
+            LET MUT(s, "init");
             LET(get, FUN((), s));
             LET(set, FUN((x), SET(s, x)));
             set("updated");
@@ -18216,8 +18198,8 @@ mod tests {
         "#;
         // After set("updated"), the cell behind s is "updated";
         // get() reads "updated" because both closures share the
-        // same outer-scope cell (E-CloCap upgraded it to MUTABLE
-        // when either closure was called).
+        // same outer-scope cell. The cell is mutable because the
+        // binding said `LET MUT` (v1.0.4 §3.3 — no capture upgrade).
         assert_eq!(run(src).unwrap(), Value::String("updated".into()));
     }
 
@@ -18227,7 +18209,7 @@ mod tests {
     #[test]
     fn p4_a2_closure_shared_cell_increment() {
         let src = r#"
-            LET(s, 0);
+            LET MUT(s, 0);
             LET(add, FUN((x), SET(s, +(s, x))));
             add(10);
             add(32);
@@ -18238,7 +18220,8 @@ mod tests {
     }
 
     /// `SET` on a binding in the same scope (not captured) raises
-    /// E0024 per spec 搂6.4: cells are IMMUTABLE until captured.
+    /// E0024 per v1.0.4 §3.3/§3.4: the cell is IMMUTABLE and there
+    /// is no capture upgrade (removed 2026-11-29, SR-001).
     #[test]
     fn p4_a2_set_non_captured_is_e0024() {
         let src = r#"
@@ -18281,18 +18264,19 @@ mod tests {
         assert_eq!(err.diagnostic().code, ErrorCode::E0030);
     }
 
-    /// `LET` + `SET` + read round-trip: verify the cell machinery
+    /// `LET MUT` + `SET` + read round-trip: verify the cell machinery
     /// works for the "closure that accumulates via SET" pattern.
-    /// Note: SET on `i` from a WHILE body where `i` is not captured
-    /// is E0024 per spec 搂6.4; here we wrap the loop in a closure
-    /// `loop` that captures `i` so E-CloCap upgrades the cell.
+    /// Note: v1.0.4 §3.3 — there is no closure-capture upgrade
+    /// (removed 2026-11-29, SR-001), so accumulators captured by a
+    /// closure must be declared `LET MUT`; a plain `LET` captured
+    /// this way is E0024 (see `p4_a2_captured_let_set_is_e0024_during_call`).
     #[test]
     fn p4_a2_let_set_read_roundtrip() {
         let src = r#"
             LET(accum, FUN((n),
-                LET(s, 0);
+                LET MUT(s, 0);
                 LET(step, FUN((x), SET(s, +(s, x))));
-                LET(i, 1);
+                LET MUT(i, 1);
                 LET(loop, FUN((),
                     IF(<=(i, n),
                         step(i);
@@ -18309,25 +18293,43 @@ mod tests {
         assert_eq!(run(src).unwrap(), Value::Integer(55));
     }
 
-    /// The mutability upgrade is *not* reverted when the closure
-    /// returns: once captured, the cell stays MUTABLE for the rest
-    /// of the program (per E-CloCap -- "captured cells stay MUTABLE").
+    /// [v1.0.4 §3.3 / SR-001 修复 2026-11-29] There is **no** mutability
+    /// upgrade — neither during nor after a call: a captured `LET`
+    /// binding stays immutable forever (E-CloCap removed; see
+    /// `invoke_closure`).
     #[test]
-    fn p4_a2_mutable_upgrade_persists_after_closure_returns() {
-        // `s` is captured by the inner closure. After `inner` returns,
-        // `s` is still MUTABLE in the outer scope, so SET works
-        // directly from the outer scope.
+    fn p4_a2_captured_let_set_is_e0024_during_call() {
         let src = r#"
             LET(outer, FUN((),
                 LET(s, 0);
                 LET(inner, FUN((), SET(s, 100)));
+                inner();
+                s
+            ));
+            outer()
+        "#;
+        let err =
+            run(src).expect_err("SET on a captured immutable LET must be E0024 during the call");
+        assert_eq!(err.diagnostic().code, ErrorCode::E0024);
+    }
+
+    #[test]
+    fn p4_a2_no_upgrade_persists_after_closure_returns() {
+        // Same shape as the old upgrade-pinning test: the inner call
+        // only READS `s`; the outer `SET(s, 200)` after the call must
+        // still be E0024 — a call leaves no mutability behind.
+        let src = r#"
+            LET(outer, FUN((),
+                LET(s, 0);
+                LET(inner, FUN((), s));
                 inner();
                 SET(s, 200);
                 s
             ));
             outer()
         "#;
-        assert_eq!(run(src).unwrap(), Value::Integer(200));
+        let err = run(src).expect_err("no mutability upgrade persists after a closure returns");
+        assert_eq!(err.diagnostic().code, ErrorCode::E0024);
     }
     #[test]
     fn fun_return_void() {
@@ -20664,10 +20666,11 @@ entry = "main.wll"
 
     #[test]
     fn while_with_break_exits_loop() {
-        // Break terminates the loop; consume the signal. The counter is
-        // a captured cell mutated via SET inside a closure (§6.4).
+        // Break terminates the loop; consume the signal. The counter
+        // is a captured `LET MUT` cell mutated via SET inside a
+        // closure (v1.0.4 §3.3: no capture upgrade, SR-001).
         let v = run("LET(main, FUN((), \
-             (LET(i, 0); \
+             (LET MUT(i, 0); \
              LET(inc, FUN((), SET(i, +(i, 1)))); \
              WHILE(<(i, 10), IF(==(i, 3), BREAK(), inc())); \
              i))); \
@@ -20679,7 +20682,7 @@ entry = "main.wll"
     #[test]
     fn for_over_array() {
         let v = run("LET(main, FUN((), \
-             (LET(s, 0); \
+             (LET MUT(s, 0); \
              LET(add, FUN((v), (SET(s, +(s, v)); s))); \
              FOR(x, [1, 2, 3], add(x)); \
              s))); \
@@ -20693,7 +20696,7 @@ entry = "main.wll"
         // FOR over a dict iterates the keys (sorted).
         let v = run(r#"
             LET(main, FUN((),
-                (LET(s, 0);
+                (LET MUT(s, 0);
                  LET(add, FUN((v), (SET(s, +(s, v)); s)));
                  FOR(k, ["a": 1, "b": 2], add(1));
                  s)
@@ -20708,7 +20711,7 @@ entry = "main.wll"
     fn for_over_string() {
         let v = run(r#"
             LET(main, FUN((),
-                (LET(s, 0);
+                (LET MUT(s, 0);
                  LET(add, FUN((v), (SET(s, +(s, v)); s)));
                  FOR(c, "abc", add(1));
                  s)
@@ -20728,7 +20731,7 @@ entry = "main.wll"
     #[test]
     fn for_with_break_exits_loop() {
         let v = run("LET(main, FUN((), \
-             (LET(s, 0); \
+             (LET MUT(s, 0); \
              LET(add, FUN((v), (SET(s, +(s, v)); s))); \
              FOR(i, [1, 2, 3, 4, 5], IF(==(i, 3), BREAK(), add(i))); \
              s))); \
@@ -20741,7 +20744,7 @@ entry = "main.wll"
     #[test]
     fn for_with_continue_skips_rest_of_body() {
         let v = run("LET(main, FUN((), \
-             (LET(s, 0); \
+             (LET MUT(s, 0); \
              LET(add, FUN((v), (SET(s, +(s, v)); s))); \
              FOR(i, [1, 2, 3, 4, 5], IF(==(i, 3), CONTINUE(), add(i))); \
              s))); \
@@ -22673,7 +22676,7 @@ TYPE(v);
         // LET shadows per §6.6 (Phase I1).
         let src = r#"
             LET(main, FUN((),
-                (LET(out, "");
+                (LET MUT(out, "");
                  LET(append, FUN((s), (SET(out, +(out, s)); out)));
                  FOR(i, [1, 2, 3], append(FORMAT("[{0}]", i)));
                  out)
@@ -23503,7 +23506,7 @@ TYPE(v);
         let err = run_std(
             r#"
             IMPORT("wlwl:std.collection", ["MAP"]);
-            LET(counter, 0);
+            LET MUT(counter, 0);
             MAP([1, 2, 3, 4], FUN((x),
                 SET(counter, +(counter, 1));
                 IF(>(x, 2), ERR("boom"), *(x, x))
