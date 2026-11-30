@@ -233,6 +233,23 @@ fn make_member_call(
         let text = payload.to_string();
         // ── 2. 用宿主分配器分配 `args_json` ─────────────────────────────
         // ⚠ 扩展**只读**这个缓冲；调用返回后由宿主释放（头文件写死了这一点）。
+        //
+        // ⚠ [SR-020 修复 2026-11-30] ABI 的分配器签名是 `fn(size: u32)`
+        //   （`abi.rs` 的 `ExtAllocFn`）⇒ 载荷长度**必须**先落在 u32 内，
+        //   否则 `text.len() as u32` 会**静默截断**：按截断后的小值分配、
+        //   却按全量 `text.len()` 拷贝 ⇒ **堆越界写**。
+        //   可达性极低（需 ≥ 4 GiB 实参 JSON），但这是信任边界上的内存
+        //   安全问题 ⇒ 直接诊断化，不改 ABI。
+        if text.len() > (u32::MAX as usize) - 1 {
+            return Err(ext_diag(
+                ErrorCode::E0030,
+                format!(
+                    "arguments to extension member '{}' are too large for the extension ABI ({} bytes)",
+                    qualified,
+                    text.len()
+                ),
+            ));
+        }
         let args_ptr = unsafe { host_alloc(text.len() as u32 + 1) };
         if args_ptr.is_null() {
             return Err(ext_diag(

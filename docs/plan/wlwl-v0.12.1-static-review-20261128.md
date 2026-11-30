@@ -127,24 +127,32 @@
 ### 词法 / 语法 / Formatter（A1）
 
 **SR-004**｜Formatter 对「插值体含多语句块」产出空 `${}`：表达式静默丢失 + 幂等被破 —— `impl/crates/wlwl-formatter/src/lib.rs:341`（`render_inline(e).unwrap_or_default()`，根因 :85-93）。`${(A(1); 2)}` 是合法程序（§1.8 插值体按完整表达式语法），多语句块无 inline 形态 ⇒ 写出**空** `${}` ⇒ 再解析为 `Interpolated([])`（同时击穿 ast/lib.rs:56-57 的「at least one part」不变量）⇒ 二次 fmt 得 `""` ⇒ 一次 fmt 输出与二次不相等（幂等破坏），且被丢弃的是**带副作用的表达式**。formatter 的 100+ fixtures **无一条插值用例** ⇒ 测不到。修法：`StrPart::Expr` 分支改用 `render(e, 0)`；`unwrap_or_default` 换显式报错；补插值 fixtures。**确认**。
+  - ✅ **已修 2026-11-30**：新增 `Slot` 三态 + 拆掉全部 5 处 `unwrap_or_default()`；顺带修同族两缺陷（表达式位块丢括号、`quote()` 不转义 `$`）。契约 formatter 41 例（28 形态扫描）。
 
 **SR-005**｜字符串/字节串字面量接受裸 CR（LF 报 E0002、CR 静默收进值）—— `impl/crates/wlwl-lexer/src/lib.rs:838-845`（read_string 兜底臂）、`:575-590`（read_bytes 同款）。§1.8 的 `string_element` 排除换行，而 §1.1 明文 `\r` 是三种等价换行之一 ⇒ `"a<CR>b"` 应与 `"a<LF>b"` 同报 E0002，实测路径 rc=0、值内含 0x0D。D11-026 的换行测试只覆盖 token 间与块注释内，字符串内部未覆盖。修法：两处兜底分支把 `b'\r'` 与 `b'\n'` 同判 E0002；补一条判别性测试。**确认**。
+  - ✅ **已修 2026-11-30**：`read_string`/`read_bytes` 兜底把裸 CR 与 LF 同判 E0002。契约 `lexer_crlf_and_span_contract` 17 例。
 
 **SR-006**｜解析/词法/格式化全链路无递归深度上限，深层嵌套栈溢出且不可诊断 —— `impl/crates/wlwl-parser/src/lib.rs:770/2688/679`、`wlwl-lexer/src/lib.rs:1228/1263/878`、`wlwl-formatter/src/lib.rs:453`、`wlwl-ast/src/stable.rs:82`。四条递归路径均无深度计数；CLI 用 512MB 线程缓解，但**库 API（`wlwl_parser::parse` 公开面）只有默认 8MB 栈**；栈溢出不是 panic，`catch_unwind` 接不住 ⇒ 无任何诊断、退出码不在规范表内。eval 侧同类问题已按 `MAX_CALL_DEPTH=2000`「标定 + 保守取值」收敛，本侧未做同款。修法：按 eval 侧同款流程给四条递归路径加标定上限（超限报既有解析码）。**确认**（无上限）；崩溃阈值未实测。
 
 **SR-007**｜插值体内所有 AST 节点 span 指向内层假坐标（1:1 起），用户可见诊断错位 —— `impl/crates/wlwl-lexer/src/lib.rs:915-933`（内层 `lex` 以插值体为坐标系，无重映射）、`wlwl-parser/src/lib.rs:2496-2527`。第 10 行的 `"${nope}"` 里未定义名 E0020 会报「line 1」。违 §11.1 的位置字段语义。修法：`read_interp_body` 记录内层体在源文件的起始 (line,col)，对内层 token span 做一次性平移。**确认**。
+  - ✅ **已修 2026-11-30**：`read_interp_body` 对内层 token span 做基址平移；实测 `${未定义名}` 从报 `1:1` 改为报 `10:10`。
 
 ### 求值器核心（A2）
 
 **SR-008**｜累加器快路径放宽 `+`/`CONCAT` 的操作数类型：识别命中时标量右操作数被静默追加，未命中报 E0030 —— `impl/crates/wlwl-eval/src/lib.rs:7102-7108`（`+` 的 Cell 分支）、`:2904-2916`（CONCAT 同款）。`LET MUT(acc, []); WHILE(<(LEN(acc),3), SET(acc, +(acc, 5)));` 被识别 ⇒ 输出 `[5,5,5]`；同一形状只要多一处 `acc` 普通读（判 miss）即报 `E0030: cannot add ARRAY and INTEGER`。违 §4.3 的 `+` 类型规则与 ADR-0032 S4 自己的验收判据「识别成功时输出与不识别时逐字节相同」。修法：Cell 分支右操作数非 `Array`/`Cell` 走原类型错分支。**确认（已复读）**。
+  - ✅ **已修 2026-11-30**：Cell 分支对非 Array 右操作数落到既有类型错分支（不再静默 push）。
 
 **SR-009**｜`acc_cell_share` 不检查被调者是否被用户遮蔽 —— `lib.rs:10429-10447`（对照字典版 `acc_dict_share:10487` 有 `self.env.get(callee).is_some()` 防护，数组版缺）。`allow_builtin_shadow` 下用户函数拿到共享可变 cell ⇒ 循环中途无 `SET` 的旁路观察值随原地追加变化（违 §19.1 值语义）。触发面窄（需特性开关）。修法：照抄字典版的遮蔽检查。**确认**。
+  - ✅ **已修 2026-11-30（降 P2）**：补遮蔽检查 + `builtin_len` 补 `Value::Cell` 臂；⚠ 核实确认原报「漂移后果」不成立（`CellVec::clone` 深拷贝）。
 
 **SR-010**｜strict_types 边界检查没有 INTEGER→FLOAT 放宽 —— `lib.rs:12484-12520`（纯字符串等值比较）。违 §5.2.1（「INTEGER 满足 FLOAT……静态层的判定必须一致」）与 ADR-0010 的明确决定（silent upcast even under strict）；ADR 记载的落点 `strict_types_invocation_check` 在现源码已不存在。`FUN((x: FLOAT), x)` 传 `1` 在 strict 下报 E0033。修法：比较前加数值放宽；补契约。**确认**。
+  - ✅ **已修 2026-11-30**：strict_types 加 `INTEGER` 满足 `FLOAT` 放宽（反方向不放宽）。
 
 **SR-011**｜控制流构造把 Transfer 转移出来的未消费令牌静默丢弃 ⇒ E0103 漏报（4 处同族）—— `lib.rs:9933-9954`（IF 无 else）、`:10194-10199`（WHILE 条件）、`:13285`（MATCH default 臂）、`:10239`（FOR 迭代源）。条件/scrutinee/迭代源按 Transfer 读走令牌后，命中臂结果（`eval_expr(then_branch)` 等）不并回集合 ⇒ `LET(a, [ERR("x")]); IF(a, 0);` 一条 E0103 都不报。X-17 的登记读数只覆盖语句值丢弃点，控制流这一族不在登记内。修法：四处收尾把源 Outcome 的 `unconsumed` 并集挂到结果（同 `eval_match` 命中臂的 `distribute_unconsumed` 机制）。**确认（静态路径已复读）；运行时复现待补**。
+  - ✅ **已修 2026-11-30**：实测 **7 处**（比本报告多 3 处）令牌丢点全部并回结果；连带订正 `result_contract` 一条过期期望（E0102 ⇒ E0103，依 X-20）。
 
 **SR-012**｜MATCH / LET 的字面量模式用同型相等，不满足 §7.2「按 §2.4 相等匹配」—— `lib.rs:13218-13227`（`values_equal_loose` 落兜底 `false`）。§2.4 规定 `==(1, 1.0)` 为 TRUE ⇒ `MATCH(1.0, [[1, "int"]])` 按规范应命中，实现落 default。修法：字面量模式改走 `values_equal`（容器型字面量模式不存在，无副作用面）。**确认**。
+  - ✅ **已修 2026-11-30**：`values_equal_loose` 加跨型数值臂 + 静态侧 `matchx.rs` 的 `LitKey` 归一。
 
 ### 错误模型（A3）
 
@@ -161,18 +169,22 @@
 ### 标准库核心面（A6）
 
 **SR-017**｜成员 `FORMAT` / `FORMAT_NAMED` 的字典实参渲染把键序改写成字典序，与全局内建 `FORMAT` 分叉且未按「刻意分歧」体例登记 —— `impl/crates/wlwl-std/src/format.rs:149-181`（走 serde_json `Map` 迭代）、`:505-511`（经 `wrap` 进 serde_json 中间表示；workspace 未启用 `preserve_order` ⇒ BTreeMap 字典序）。标准库册 §4 明文「本成员与全局内建 FORMAT 是**同一个函数**」，渲染以 §2.5/§10.7 的 `STR` 口径 = **插入序**为准；§4.1 只登记了 RESULT 渲染一条刻意分歧。同仓 io.rs 的 PRINT 已把同款问题修掉（io 侧 F-01），format 未跟进；`format_contract` 无键序断言。修法：迁出 `wrap` 直通 `Value` 渲染（照 io 先例），或按 §4.1 体例登记分歧并钉两路输出。**确认**。
+  - ✅ **已修 2026-11-30**：成员渲染迁出 `wrap` 直通 `Value`（插入序），保住 §4.1 差异与闭包 E0030。契约 `format_key_order_contract` 14 例。
 
 **SR-018**｜`UNIQ` 仍是 O(n²)，违标准库册 §5.3 的规范性复杂度条款，且旧豁免注已失效 —— `impl/crates/wlwl-std/src/collection.rs:620-634`（`out.iter().any(values_equal)` 线性扫描）。§5.3 明文「依赖 DICT 的成员（UNIQ / GROUP_BY / DEDUP_BY / KEY_BY）整族代价**必须**是 O(n) 期望」；规范实现注把平方级归因于字典线性扫描并承诺「字典改哈希索引后整族随之达标」—— 该前提已随 X-04 兑现，GROUP_BY/DEDUP_BY/KEY_BY 均已 `HashMap` 达标，但 UNIQ 的平方来源是**它自己的去重扫描**（不走字典）。代码注释诚实承认「把 UNIQ 做成线性是一次独立的设计裁决」，但**一致性册 §5.4 没有这条登记** ⇒ 现状是靠一条已失效的实现注悬置硬条款。修法：二选一 —— ① 给 `Value` 定哈希语义（处理 NaN / `1` vs `1.0`）立项收敛；② 按 §5.4 体例显式登记「UNIQ 仍呈平方级」并给收敛路线。**确认（已复读）**。
 
 ### 文本/安全面（A7）
 
 **SR-019**｜`HTML_SANITIZE_SCRIPT` 对含 INTEGER/INSTANCE 键的字典产生原生诊断，违 §13.4「没有任何值能让它出错」—— `impl/crates/wlwl-std/src/sanitize.rs:124-127` → `json.rs:488-491`（`value_to_json` 对字典键写死 `Value::String` 否则 `Err(bad(...))`）。语言层合法字典键含 INTEGER/INSTANCE（§2.1 明列三型，`dict_key_type_gate` 放行）⇒ **合法值**得到 E0030。`sanitize_contract` 的 SCRIPT 段只喂字符串键容器，照不到该角。修法：① 成员内先把非 STRING 键按 §2.1 序列化成 JSON 对象键；或 ② 走一致性册登记为已定义例外；或 ③ 复用 `std.json::STRINGIFY` 的既有边界。**确认**。
+  - ✅ **已修 2026-11-30**：INTEGER 键 ⇒ 十进制文本；INSTANCE 键 ⇒ 稳定 display 文本 + 冲突 `#2`。契约 `sanitize_script_dict_key_contract` 13 例。
 
 ### 扩展机制 / CLI（A8）
 
 **SR-020**｜扩展 FFI 边界：`text.len() as u32` 截断可致堆溢出 —— `impl/crates/wlwl-ext/src/registry.rs:236-249`。`host_alloc(text.len() as u32 + 1)` 按**截断后**的 u32 分配，`copy_nonoverlapping(..., text.len())` 按**全量** usize 拷贝 ⇒ 实参 JSON ≥ 2³² 字节时堆溢出。触发需 4 GiB 实参（可达性低），但属信任边界上的真实内存安全缺陷。修法：分配前判 `text.len() > u32::MAX - 1` ⇒ 报 E0030；不改 ABI。**确认（已复读）**。
+  - ✅ **已修 2026-11-30**：分配前判 `len > u32::MAX-1` ⇒ E0030（不改 ABI）。
 
 **SR-021**｜Windows 依赖项 DLL 搜索顺序仍含 CWD/PATH，注释高估了防护 —— `impl/crates/wlwl-ext/src/dynlib.rs:74-92`。`LOAD_WITH_ALTERED_SEARCH_PATH` 只把「应用程序目录」替换成「DLL 目录」；**依赖项**解析仍按标准顺序走 CWD 与 PATH ⇒ 主 DLL 本体（绝对路径）不可劫持，但扩展依赖的库可被 CWD/PATH 同名 DLL 劫持 —— 注释「CWD 里放一个同名 DLL 劫持不了它」与实际语义不符。修法：改用 `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`（KB2533623），或在注释与扩展文档如实写明残留搜索面。**确认**（Microsoft 文档语义明确）。
+  - ✅ **已修 2026-11-30**：改用 `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR \| SEARCH_SYSTEM32` + 旧系统回退；不实注释已订正。
 
 ---
 

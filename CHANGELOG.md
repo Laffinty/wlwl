@@ -1,4 +1,4 @@
-## [Unreleased] — 静态审计处置批（P0 三条全清：SR-001 / SR-002 / SR-003）
+## [Unreleased] — 静态审计处置批（P0 三条全清 + P1 十一条修复）
 
 > ⚠ 本段是**未发布**的修复批（版本号未定；发版时由业主定版号并同步
 > `impl/Cargo.toml`，本段届时改名）。输入 = 静态审计报告
@@ -122,6 +122,60 @@ sync 握手形态在修复树上同样再停泊，不可用作判据）；单层
 | `cargo test --locked -p wlwl-eval --lib`（A 修后单跑） | **921 passed / 0 failed** |
 | 动态复现（修复后二进制） | `/(INT(-2^63.0),-1)` 与 `%` 同型 ⇒ `E0035` / exit 1（修前 panic/101）；TRY 搁浅形态 ⇒ TRUE→值→exit 0（修前 E0053） |
 | `cargo test --locked --all-targets --no-fail-fast`（P0 三条修毕全量，2026-11-30） | **140 个 target · 3538 passed / 9 failed**；失败 target 仅 2 个且**全部环境性**（wlwl-error 5 + `stdlib_appendix_a_sync` 4，两守卫刻意要求规范仓检出，CI 已覆盖）⇒ **真失败 0**（+2 target = 本批两份新契约；对比 SR-001 批的 3506：+32 = 两契约 14 例 + common 自检） |
+| `cargo test --locked --all-targets --no-fail-fast`（**P1 修复批全量**，2026-11-30） | **144 个 target · 3639 passed / 9 failed**；失败 target 仅 2 个且**全部环境性**（同上一行）⇒ **真失败 0**（+4 target = lexer/formatter/eval_semantics/format_key_order/sanitize_script_dict_key 五份新契约中三个为新 target；+101 passed 对比 P0 批 3538） |
+| `cargo fmt --all -- --check` / `cargo clippy --locked --workspace --all-targets -- -D warnings`（P1 批） | **0 diff / 0 error** |
+
+### 八、P1 修复批（2026-11-30 · 多 agent 核实 + 修复）
+
+> **流程**：4 个核实 agent 并行（静态读码 + 现成二进制动态复现，全部要求「与既有登记读数一致即不是缺陷」的防误报纪律）⇒ 逐条判定 **属实 / 部分属实 / 不属实 / 需裁决** ⇒ 属实的按文件面切分给修复 agent，每条都做**负向验证**（改回缺陷形态必红）。规范基线 = 讲范仓 **v1.0.4**。
+
+#### 八之一、词法 / 格式化（SR-004 / SR-005 / SR-007 / SR-007b）
+
+| 项 | 缺陷（实测） | 修复 |
+|---|---|---|
+| **SR-004** | Formatter 对「插值体含多语句块」产出**空 `${}`**：`"${(PRINT(1); 2)}"` ⇒ fmt 得 `"${}"`（**副作用表达式被静默丢掉**）⇒ 二次 fmt 得 `""` ⇒ **幂等被破**、`fmt --check` 跑自己的产物报 `W0053`（该输入无规范形式） | 新增 `Slot` 三态（`Bracketed` / `Implicit` / `OneLine`）区分位置语义；插值槽用 `Slot::OneLine` ⇒ 块渲染成 `(a; b)`（**单行**，因字符串内裸 LF 是 E0002）；**拆掉全部 5 处 `unwrap_or_default()`**（插值 1 + 兜底 1 + pattern 3 处经查不可达，改为 total 函数） |
+| **SR-004 同族（核实新发现）** | 块在**表达式位**丢括号 ⇒ `F((PRINT(1); 2))` 产物 `E0011` 不可解析；`LET(a, [(PRINT(1); 2)])` ⇒ 静默变空 | 随 `Slot` 一并修（表达式位 ⇒ `Bracketed`，分支位 ⇒ `Implicit` 跨行） |
+| **SR-004 同族（核实新发现）** | `quote()` 不转义 `$` ⇒ `"multi \${escape} literal"` 格式化后变成插值开头 ⇒ 产物 `E0020: undefined name 'escape'` | `quote()` 补 `\$` 转义 |
+| **SR-005** | 字符串/字节串字面量**接受裸 CR**（LF 报 E0002、CR 静默收进值）：`CODEPOINTS("a\rb")` ⇒ `[97, 13, 98]`、rc=0 | `read_string` / `read_bytes` 的兜底分支把**裸 CR** 与 LF 同判 E0002（§1.1 明文：`\n` / `\r\n` / `\r` 三者等价** ⇒ 文法里的 newline 含裸 CR） |
+| **SR-007** | 插值体内 AST 节点 span 指向**内层假坐标**（1:1 起）：12 行文件第 12 行的 `${未定义名}` ⇒ `E0020` 报 **`1:1`** | `read_interp_body` 对内层 token 的 span 做**基址平移**（记录 `${` 之后的外层 (line,col) + 内层相对偏移）；实测修后报 **`10:10`** 且源行摘录正确 |
+| **SR-007b（核实新发现）** | `bump()` 只在 `
+` 进位行号 ⇒ **CR-only 文件所有诊断行号全错**：3 行 CR-only 文件的第 3 行报 `1:27` | `bump()` 对 `
+` 也进位，并用 `prev_cr` 状态机保证 **CRLF 只进位一次**；同步改写 D11-026 测试的口径（原文「只有行列簿记允许不同」⇒ 改为三种换行**行列也等价**，§1.1 + §11.1） |
+
+**新契约**：`impl/crates/wlwl-lexer/tests/lexer_crlf_and_span_contract.rs`（17 例）· `impl/crates/wlwl-formatter/tests/formatter_tests.rs` 新增 8 组测试（33 → 41）。formatter 侧**形态扫描 28 个块位置**：fmt 成功 + 可再解析 + 幂等，failures=0。
+
+#### 八之二、求值语义（SR-008 / SR-009 / SR-010 / SR-011 / SR-012 + WHILE-ERR 挂死）
+
+| 项 | 缺陷（实测） | 修复 |
+|---|---|---|
+| **SR-008** | 累加器快路径对**非 Array** 右操作数静默 `push` ⇒ `SET(acc, +(acc, 5))` 在**被识别**时得 `[5,5,5]`、**未识别**时报 `E0030` ⇒ 行为随优化是否命中而分叉（违 §4.3 与 ADR-0032 自己的验收判据「识别成功时输出与不识别时逐字节相同」） | `+` / `CONCAT` 的 Cell 分支：右操作数非 Array/Cell ⇒ **落到既有类型错分支** |
+| **SR-009**（降 P2） | `acc_cell_share` 缺被调者遮蔽检查（字典版有）；⚠ 核实确认**所报的「漂移」不成立**（`CellVec::clone` 是深拷贝）——**真实残留**是 `LEN` 对 `Cell` 报自相矛盾的 `E0030 ... got array` | 照抄字典版的遮蔽检查（防御性对齐）+ `builtin_len` 补 `Value::Cell` 臂 |
+| **SR-010** | `strict_types` 边界检查是**纯字符串比较**，缺 §5.2.1 明文要求的 `INTEGER → FLOAT` 放宽 ⇒ `FUN((x: FLOAT), x)` 传 `1` 报 `E0033`（ADR-0010 记载的落点 `strict_types_invocation_check` **全仓不存在**） | 比较前加「INTEGER 实参满足 FLOAT 注解」的放宽（**反方向不放宽**：FLOAT 满足 INTEGER 仍 E0033） |
+| **SR-011** | 控制流构造把 Transfer 转移出的未消费令牌**静默丢弃** ⇒ 实测 **7 处**（比审计报告的 4 处多 3 处）零 `E0103`：`IF` 无 else / `WHILE` 条件 / `FOR` 迭代源 / `MATCH` default 臂 / `MATCH` 命中臂无绑定 / `&&` 左右 / `\|\|` 左右 | 各点收尾把源 Outcome 的 `unconsumed` **并回结果**（复用 `distribute_unconsumed`）；⚠ X-17 登记**只覆盖语句值丢弃点** ⇒ 本族是新增漏报 |
+| **SR-012** | 字面量模式用**同型相等** ⇒ `MATCH(1.0, [[1,"int"]], "default")` 落 `default`（而同一程序 `==(1,1.0)` 是 `TRUE`，自相矛盾）；`LET([1,x],[1.0,2])` 报 `E0026` | `values_equal_loose` 加跨型数值臂；**静态侧同步**：`wlwl-types/src/matchx.rs` 的 `LitKey` 数值归一（否则 W0117「不可达子句」判定会与运行期分叉） |
+| **⚠ 新增（核实发现，疑似 P0 级）** | **`WHILE` 条件为 `ERR` ⇒ 死循环挂死**：`LET(a, ERR("x")); WHILE(<(LEN(a), 0), 0);` **永不退出**（timeout 124）。根因：`is_truthy` 判 ERR 为真，而 `WHILE` 不在 §8.3 消费者表 ⇒ 按 §8.2/§6.2 该 ERR 应终止循环并传播（`IF` 有对应处理） | 条件得 `ERR` ⇒ **终止循环并传播**该 ERR（与 `IF` 无 else / §8.5 逃逸同口径）；未消费集合随值传递 |
+
+**新契约**：`impl/crates/wlwl-eval/tests/eval_semantics_contract.rs`（**38 例**）。
+
+#### 八之三、标准库（SR-017 / SR-019）
+
+| 项 | 缺陷（实测） | 修复 |
+|---|---|---|
+| **SR-017** | 成员 `FORMAT`/`FORMAT_NAMED` 经 `crate::wrap` 进 `serde_json`（`Map` = BTreeMap，未开 `preserve_order`）⇒ **字典键序被改写成字典序**：成员 `[a: 2, b: 1]` vs 全局内建 `[b: 1, a: 2]` ⇒ 违 §4「同一个函数」+ §2.1/§18.3.1「键序是插入序，可观察」 | 成员渲染**迁出 `wrap`**、直通 `Value`（照 `io.rs` 的 PRINT 先例）⇒ 插入序；⚠ **保留** §4.1 已登记的 `RESULT` 差异（成员解包 `OK`）与既有「非数据值 ⇒ E0030」。⚠ **不可**给 `serde_json` 开 `preserve_order`（crate 级 feature，会破坏 `std.json` 的 **字典序**规范行为） |
+| **SR-019** | `HTML_SANITIZE_SCRIPT` 对含 **INTEGER 键**的**合法**字典（§2.1 三型键）报原生 `E0030: expected string dict key` ⇒ 违 §13.4「**没有任何值能让它出错**」 | 成员**本地**把非 STRING 键规范化为 JSON 对象键：`INTEGER` ⇒ 十进制文本；`INSTANCE` ⇒ **稳定 display 文本**（无内存地址）+ 同文本冲突追加 `#2`/`#3`（防 JSON 重复键丢数据）；⚠ 共享的 `crate::json::value_to_json` **语义未动**（`STRINGIFY` 对整数键是否也该接受 = **待裁决项**） |
+
+**新契约**：`impl/crates/wlwl-eval/tests/format_key_order_contract.rs`（**14 例**，含「§4.1 差异仍在」与「闭包仍 E0030」两例）· `impl/crates/wlwl-eval/tests/sanitize_script_dict_key_contract.rs`（**13 例**）。
+
+#### 八之四、核实结论里未修 / 降级 / 待裁决的项
+
+| 项 | 核实判定 | 处置 |
+|---|---|---|
+| **SR-006**（解析/词法/格式化无递归深度上限） | **属实**：CLI 实测括号 **34000 层 OK / 36000 层崩**（`STATUS_STACK_OVERFLOW` 0xC00000FD，**不是 101**、无诊断）；`check`/`run`/`fmt` 三路皆崩 | **本轮不修**：直接加上限会与 §0.4「必须接受所有一致程序」冲突 ⇒ **需要新诊断码 + 规范条款** ⇒ 单独立项 |
+| **SR-018**（UNIQ 平方级） | **属实且是规范性硬条款**（§5.3「**必须**是 O(n) 期望」）；实测 40k 元素 **9.4 s**（同机 DEDUP_BY 0.6 s，~15×）；⚠ **规范文本自身有过期缺陷**：§5.3 实现注把平方归因于「字典线性扫描」并承诺「字典改哈希索引后四员达标」——该前提已随 X-04 兑现，而 UNIQ 的平方来源是**它自己的去重扫描**，且注指向的 §18.6 行**不存在** | **本轮不修**：要给 `Value` 定哈希语义（NaN≠自身、`1`=`1.0`、Dict 无序、闭包结构相等）⇒ **独立裁决**；本轮**登记**为待办 + 规范侧文本须订正 |
+| **SR-020**（FFI `len as u32` 截断） | **属实**（按截断值分配、按全量拷贝）但**可达性极低**（需 ≥4 GiB 实参 JSON；ABI 本身只表达 u32） | 建议 **降 P2**；修法 = 分配前判 `len > u32::MAX-1` ⇒ E0030（1 行 + 1 契约） |
+| **SR-021**（DLL 依赖项搜索顺序） | **部分属实**：`LOAD_WITH_ALTERED_SEARCH_PATH` **不覆盖依赖项** ⇒ CWD/PATH 仍在（`VCRUNTIME140.dll` 是真实目标）；注释「CWD 劫持不了」不实 | 建议 **降 P2**；修法 = 改 `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR \| SEARCH_SYSTEM32` + 旧系统回退；**注释必改** |
+| **SR-013 / SR-014 / SR-015 / SR-016**（`==` 的 ERR 透传 / 取消扫描 / 死锁检测盲区 / AWAIT 过早放弃） | ⚠ **核实未完成**（负责的 agent 撞上 Token Plan 用量上限中断） | **保持待核实**，下一轮重跑核实 |
+
 
 ## [v0.12.1] — 2026-11-01（**正式版** · 第三方独立审计落地批 · **五处行为破坏性变更**）
 

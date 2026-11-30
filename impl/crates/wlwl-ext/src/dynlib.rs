@@ -71,9 +71,24 @@ mod imp {
         fn FreeLibrary(module: *mut c_void) -> i32;
     }
 
-    /// `LOAD_WITH_ALTERED_SEARCH_PATH`：依赖项从 **DLL 自己所在的目录**找，
-    /// 而不是从当前工作目录找 ⇒ CWD 里放一个同名 DLL 劫持不了它。
+    /// [SR-021 修复 2026-11-30] **依赖项**的搜索面。
+    ///
+    /// ⚠ 旧注释声称「`LOAD_WITH_ALTERED_SEARCH_PATH` ⇒ 依赖项从 DLL 自己
+    /// 所在的目录找，CWD 里放一个同名 DLL 劫持不了它」—— **那句是错的**：
+    /// 该 flag 只把「应用程序目录」换成「该 DLL 的目录」，标准搜索顺序的
+    /// 其余环节（System32 → Windows → **CWD** → **PATH**）**仍然保留**
+    /// ⇒ 依赖项若既不在 DLL 目录也不在系统目录，仍会落到 CWD/PATH。
+    ///
+    /// ⇒ 改为 `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`
+    /// （Win8 / Server 2012 起，或 Win7 + KB2533623）：搜索面 = **该 DLL 的
+    /// 目录 + System32**，**排除 CWD 与 PATH**。
+    /// ⚠ 旧系统**忽略**这两个 flag ⇒ 退回标准顺序（不比旧行为更差）；
+    /// 若 API 明确拒绝（`ERROR_INVALID_PARAMETER`）则回退旧 flag。
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
     const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+    /// `ERROR_INVALID_PARAMETER` —— 该平台不认上面的搜索 flag。
+    const ERROR_INVALID_PARAMETER: u32 = 87;
 
     pub fn open(path: &Path) -> Result<*mut c_void, String> {
         // ⚠ 信任门控 T3 保证路径是绝对的 ⇒ 这里不做相对路径补全。
@@ -83,13 +98,23 @@ mod imp {
             .chain(std::iter::once(0))
             .collect();
         // SAFETY: `wide` 是 NUL 结尾的 UTF-16 串，`flags` 为常量。
-        let handle = unsafe {
+        let mut handle = unsafe {
             LoadLibraryExW(
                 wide.as_ptr(),
                 std::ptr::null_mut(),
-                LOAD_WITH_ALTERED_SEARCH_PATH,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
             )
         };
+        // 旧系统（< Win8，且未打 KB2533623）不认这两个 flag ⇒ 回退旧行为。
+        if handle.is_null() && last_error() == ERROR_INVALID_PARAMETER {
+            handle = unsafe {
+                LoadLibraryExW(
+                    wide.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_WITH_ALTERED_SEARCH_PATH,
+                )
+            };
+        }
         if handle.is_null() {
             return Err(format!(
                 "could not load dynamic library '{}' (Windows error {})",

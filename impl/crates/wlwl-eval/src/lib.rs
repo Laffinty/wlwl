@@ -1860,6 +1860,15 @@ fn builtin_len(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
         Value::String(s) => s.chars().count() as i64,
         Value::Array(a) => a.len() as i64,
         Value::Dict(d) => d.len() as i64,
+        // ⚠ [SR-009 · 2026-11-30] 累加器 cell(数组版):键数/元素数与普通数组
+        //   **逐字相同**(读的是同一份载荷)。少了这一臂,`LEN(a)` 在识别命中的
+        //   循环里会报 `E0030: LEN: expected string/array/dict, got array`
+        //   —— 诊断文案**自相矛盾**(说期待 array、又说拿到 array)⇒ 那是
+        //   **可观察的语义破坏**(程序原本能跑,优化后报错)。
+        Value::Cell(c) => c.borrow().len() as i64,
+        // ⚠ 字符串累加器 cell(`G-17`):长度与普通字符串**逐字相同**
+        //   (`CellStr::chars()` 就是 `LEN` 的口径 —— 码点数,不是字节数)。
+        Value::CellStr(c) => c.chars() as i64,
         // ⚠ [ADR-0035 D4] 累加器 cell:键数与普通字典**逐字相同**(读的是同一
         //   份载荷)。少了这一臂,`LEN(d)` 在识别命中的循环里会报 `E0030` ——
         //   那是**可观察的语义破坏**(程序原本能跑,优化后报错)。
@@ -2901,17 +2910,38 @@ fn builtin_concat(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> 
         // (返回 `share()` 的同一个 cell,不是 `clone()`)。
         // ⚠ 借来的引用在这里就结束 —— 持有它时若去 `borrow_mut` 同一个 cell
         // 会撞 `RefCell` 的运行期借用检查。
+        //
+        // ⚠ [SR-008 · 2026-11-30] **类型闸门**:右操作数只放行
+        //   `Array` / `Cell` / `Null` 三个形态;其余形态**落到与未识别路径
+        //   逐字相同的类型错分支**。此前这一支对任何右操作数一律
+        //   `push(copy_array_element(other))`(把标量塞进数组)⇒
+        //   `CONCAT(acc, 5)` 在**识别命中**时得到 `[5]`,在**识别未命中**时
+        //   得到 `E0030: CONCAT: expected (ARRAY, ARRAY) or (STRING, STRING),
+        //   got (array, integer)` ⇒ 行为随「是否被识别成累加器」分叉 ⇒
+        //   违反 `ADR-0032` §1 判据①(规范 §10.1 row 7:`CONCAT(a,b)` 是
+        //   **两数组连接**)。
         (Value::Cell(c), _) => {
-            let mut v = c.borrow_mut();
             match &args[1] {
-                Value::Array(items) => v.extend(wlwl_value::copy_array_elements(items)),
+                Value::Array(items) => {
+                    let items = wlwl_value::copy_array_elements(items);
+                    c.borrow_mut().extend(items);
+                }
                 Value::Cell(other) => {
-                    let o = other.borrow();
-                    v.extend(wlwl_value::copy_array_elements(&o));
+                    // ⚠ 先拷出右 cell 的内容再 extend(见 `builtin_add` 的同款
+                    //   说明:持有左 cell 的可变借用时借右 cell,同一 cell 会 panic)。
+                    let items = wlwl_value::copy_array_elements(&other.borrow());
+                    c.borrow_mut().extend(items);
                 }
                 Value::Null => {}
                 other => {
-                    v.push(wlwl_value::copy_array_element(other));
+                    return Err(type_error(
+                        "CONCAT",
+                        format!(
+                            "expected (ARRAY, ARRAY) or (STRING, STRING), got ({}, {})",
+                            type_name(&args[0]),
+                            type_name(other),
+                        ),
+                    ));
                 }
             }
             Ok(Outcome::normal(Value::Cell(c.share())))
@@ -6899,6 +6929,28 @@ fn distribute_unconsumed(parent: &[Value], sub_values: &[&Value]) -> Vec<Unconsu
     out
 }
 
+/// [SR-011 · 2026-11-30] 父集合里**没被分发出去**的那部分(残余)。
+///
+/// [`distribute_unconsumed`] 只**挑**走它分发的那些(按内容从父集合的副本里
+/// 移除),**父集合本身不动** ⇒ 需要单独算「剩下的那些」。
+///
+/// ⚠ 典型场景:`MATCH` 的命中臂**没有绑定**(通配符不建立绑定)⇒ 没有任何
+///   子值携带那个 `ERR` ⇒ 它**没被分发** ⇒ 它得有去处:转给本构造的**结果
+///   值**(§8.6.3「读入其它任何位置 → 由接收方承担」)⇒ 否则它在到达丢弃点
+///   之前就没了 ⇒ `E0103` 漏报。
+///
+/// ⚠ 口径与 [`distribute_unconsumed`] **逐字相同**(按内容相等、多重集差集):
+///   `taken` 里有几个就扣几个。
+fn unconsumed_remainder(parent: &[Value], taken: &[Value]) -> UnconsumedErrs {
+    let mut pool: Vec<Value> = parent.to_vec();
+    for t in taken {
+        if let Some(pos) = pool.iter().position(|p| *p == *t) {
+            pool.remove(pos);
+        }
+    }
+    pool
+}
+
 // ── Operator implementations (v0.3 §9) ─────────────────────────────
 
 fn expect_arity<'a>(fn_name: &str, args: &'a [Value], n: usize) -> WlwlResult<&'a Value> {
@@ -7095,13 +7147,34 @@ fn builtin_add(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
     // [v0.11.3 M7 / ADR-0032 D1 / PLAN S3] 累加器就地追加:左操作数是 cell
     // ⇒ `borrow_mut().extend(..)` 后返回**同一个** cell(`share()`,不是
     // `clone()` —— 后者会把整个数组深拷一遍,优化归零且比现在更慢)。
+    //
+    // ⚠ [SR-008 · 2026-11-30] **类型闸门**:右操作数**非 Array / Cell 时
+    //   落到下面的既有类型错分支** —— 此前这一支对任何右操作数一律
+    //   `push(copy_array_element(b))`(把标量塞进数组),于是
+    //   `+(acc, 5)` 在**识别命中**时得到 `[5]`,在**识别未命中**时得到
+    //   `E0030: +: cannot add array and integer` ⇒ 行为随「是否被识别成
+    //   累加器」分叉 ⇒ 违反 `ADR-0032` §1 判据①「识别成功时输出与不识别时
+    //   **逐字节相同**」。
+    //   ⇒ 闸门放行的两个形态(`Array` / `Cell`)与未识别路径的
+    //     `(Array, Array)` 语义**逐字相同**;其余形态走**同一条**类型错
+    //     分支(`type_name(Cell) == "array"` ⇒ 诊断文案也逐字相同)。
     if let Value::Cell(c) = a {
-        if let Value::Array(a2) = b {
-            c.borrow_mut().extend(wlwl_value::copy_array_elements(a2));
-        } else {
-            c.borrow_mut().push(wlwl_value::copy_array_element(b));
+        match b {
+            Value::Array(a2) => {
+                c.borrow_mut().extend(wlwl_value::copy_array_elements(a2));
+                return Ok(Outcome::normal(Value::Cell(c.share())));
+            }
+            Value::Cell(other) => {
+                // ⚠ 先把右 cell 的内容拷出来再 extend —— 持有左 cell 的可变
+                //   借用时去借右 cell,两者是**同一个** cell 时会撞 `RefCell`
+                //   的运行期借用检查(panic)。
+                let items = wlwl_value::copy_array_elements(&other.borrow());
+                c.borrow_mut().extend(items);
+                return Ok(Outcome::normal(Value::Cell(c.share())));
+            }
+            // ⚠ 非 Array / Cell ⇒ **不 return** ⇒ 落到下面的类型错分支。
+            _ => {}
         }
-        return Ok(Outcome::normal(Value::Cell(c.share())));
     }
     if let (Value::Array(a1), Value::Array(a2)) = (a, b) {
         // [V-01] 计数点:拷贝 n + m 个元素。
@@ -9955,17 +10028,29 @@ impl Evaluator {
         // matches the spec's design choice (C-1): failure conditions
         // route to error handling, not the success branch.
         let take_then = !matches!(&c.value, Value::Err(_)) && is_truthy(&c.value);
-        if take_then {
-            self.eval_expr(then_branch)
+        // ⚠ [SR-011 · 2026-11-30] 条件位按 `Transfer` 读 ⇒ 令牌**离开源绑定**
+        //   ⇒ 它必须随本构造的**结果值**继续(§8.6.3「读入其它任何位置 →
+        //   由接收方承担」)⇒ 否则它在**到达丢弃点之前**就丢了 ⇒ `E0103` 漏报
+        //   (缺陷形态:`LET(a, [ERR("x")]); IF(a, 0);` 一条 `E0103` 都不报)。
+        let mut branch = if take_then {
+            self.eval_expr(then_branch)?
         } else if let Some(e) = else_branch {
-            self.eval_expr(e)
+            self.eval_expr(e)?
         } else if matches!(&c.value, Value::Err(_)) {
             // No else branch + ERR condition → propagate (§8.5 escape
             // surfaces as E0102 at the top level).
-            Ok(c)
+            return Ok(c);
         } else {
-            Ok(Outcome::normal(Value::Null))
-        }
+            Outcome::normal(Value::Null)
+        };
+        // ⚠ 条件位的令牌**并回结果值**(`union_unconsumed` 只做并集,不覆盖)。
+        //   ⚠ 有 else 臂时条件位走 `Observe` ⇒ 令牌**留在源绑定** ⇒ 此处并回
+        //     的是空集(不会重复报告)。
+        //   ⚠ **就地改 `branch` 而不是另造一个 `Outcome`** —— 另造会**丢掉
+        //     `Signal`**(`Outcome::with_unconsumed` 的 signal 恒为 `None`)
+        //     ⇒ `BREAK()` / `CONTINUE()` / `RETURN` 会被吞掉 ⇒ 循环退不出来。
+        branch.unconsumed = union_unconsumed(&c.unconsumed, &branch.unconsumed);
+        Ok(branch)
     }
 
     /// v0.6 §4.3 + §8.3: short-circuit `&&` / `||`.
@@ -10019,7 +10104,13 @@ impl Evaluator {
             _ => unreachable!(),
         };
         if decide {
-            return Ok(Outcome::normal(Value::Boolean(name == "||")));
+            // ⚠ [SR-011 · 2026-11-30] 左操作数的令牌**并回结果值** —— 短路
+            //   只意味着「右操作数没被求值」,**不**意味着左操作数读出来的
+            //   令牌可以被丢掉(§8.6.3)。
+            return Ok(Outcome::with_unconsumed(
+                Value::Boolean(name == "||"),
+                left_o.unconsumed,
+            ));
         }
         let right_o = self.eval_in_mode(&args[1], ReadMode::Transfer)?;
         if right_o.signal != Signal::None {
@@ -10029,10 +10120,43 @@ impl Evaluator {
         if let Value::Err(_) = &right_o.value {
             return Ok(right_o);
         }
-        Ok(Outcome::normal(Value::Boolean(is_truthy(&right_o.value))))
+        // ⚠ [SR-011] 右操作数的令牌同样并回结果值。
+        Ok(Outcome::with_unconsumed(
+            Value::Boolean(is_truthy(&right_o.value)),
+            union_unconsumed(&left_o.unconsumed, &right_o.unconsumed),
+        ))
     }
 
     fn eval_while(&mut self, cond: &Expr, body: &Expr) -> WlwlResult<Outcome> {
+        // ⚠ [SR-015 · 2026-11-30] **`WHILE` 条件为 `ERR` ⇒ 终止循环并传播**。
+        //
+        // ## 规范依据(逐字)
+        //
+        // * §8.3 消费者注册表:`IF` / `&&` / `||` / `BOOL` / `IS_ERR` … **在表
+        //   里**;`WHILE` **不在表里** ⇒ `WHILE` **不是** `ERR` 消费者 ⇒
+        //   条件位的 `ERR` **不被消费**。
+        // * §8.2 透明传播:「**未显式处理的错误沿调用链上浮,直到被消费者处理
+        //   或逃逸到顶层(§8.5)**」⇒ 没有消费者接住它 ⇒ 它必须**逃逸**。
+        // * §6.2 WHILE:「条件为真时反复求值体。`WHILE` 表达式的值是 `NULL`。
+        //   **体产生的 `ERR` 终止循环并传播**。」⇒ 「终止循环并传播」是本构造
+        //   对 `ERR` 的**既定**处置口径。
+        // * §8.6.3 条件位:「**条件位**是「其它位置」的一种」⇒ `WHILE` 的
+        //   条件位按「其它位置」处理 ⇒ 未消费状态**转给该构造的结果值**。
+        //
+        // ## 为什么必须改(缺陷形态)
+        //
+        // `is_truthy` 把 `Err` 判为**真**(§2.3:假值恰为八个,`ERR` 不在其中)
+        // ⇒ 条件恒真 ⇒ **死循环**,程序永不退出(实测 timeout 124)。
+        // ⇒ 这不是「跑得慢」,是**挂死** —— 任何读到 `ERR` 的 `WHILE` 条件都
+        //   会把整个进程钉死。
+        //
+        // ## 最终语义
+        //
+        // 条件求值得到 `ERR` ⇒ **终止循环**并把该 `ERR` 作为 `WHILE` 的
+        // **结果值**传播出去 —— 与 `IF` **无** else 臂时的处理**逐字同款**
+        // (`eval_if` 的 `Ok(c)` 分支)⇒ 顶层表现 = §8.5 顶层逃逸 = `E0102`,
+        // rc=1。未消费集合按 §8.6.3 随该结果值一起传下去。
+        //
         // [v0.11.3 M7 / ADR-0032 D3 / PLAN S2] 累加器识别。
         //
         // ⚠ **本步只识别并计数,不改变任何行为** —— 包装成 `Cell` 与三个内建的
@@ -10204,10 +10328,25 @@ impl Evaluator {
     }
 
     fn eval_while_inner(&mut self, cond: &Expr, body: &Expr) -> WlwlResult<Outcome> {
+        // ⚠ [SR-011 · 2026-11-30] 条件位读出来的**未消费令牌**必须随本构造的
+        //   结果值继续(§8.6.3「读入其它任何位置 → 由接收方承担」)⇒ 此前它在
+        //   这里被直接丢掉 ⇒ `E0103` 漏报(缺陷形态:
+        //   `LET(a, [ERR("x")]); WHILE(<(LEN(a), 0), 0);` 一条都不报)。
+        //   ⚠ 循环会**反复**求值条件 ⇒ 每轮读到的令牌都要**并**进来
+        //     (第一轮就把源绑定的令牌取走了,后面的轮次读到的是空集)。
+        let mut cond_tokens: UnconsumedErrs = Vec::new();
         loop {
             let c = self.eval_expr(cond)?;
             if c.signal != Signal::None {
                 return Ok(c);
+            }
+            cond_tokens = union_unconsumed(&cond_tokens, &c.unconsumed);
+            // ⚠ [SR-015 · 2026-11-30] 条件求值得到 `ERR` ⇒ **终止循环**并把
+            //   该 `ERR` 传播出去(详见上面 `eval_while` 的注释)。
+            if let Value::Err(_) = &c.value {
+                // 顶层表现与 `IF` 无 else 臂时**同款**:循环的结果值就是那个
+                // `ERR` ⇒ §8.5 顶层逃逸 ⇒ `E0102`,rc=1。
+                return Ok(Outcome::with_unconsumed(c.value.clone(), cond_tokens));
             }
             if !is_truthy(&c.value) {
                 break;
@@ -10229,7 +10368,12 @@ impl Evaluator {
                     // —— 程序不报任何诊断却跳过了错误处理,所以必须在这里
                     // 把 `ERR` 提升成循环的结果原样往外传。
                     if let Value::Err(_) = &o.value {
-                        return Ok(o);
+                        // ⚠ [SR-011] 体产出 `ERR` 时,条件位读出来的令牌也
+                        //   得有去处 ⇒ 一并挂到循环的结果值上。
+                        return Ok(Outcome::with_unconsumed(
+                            o.value.clone(),
+                            union_unconsumed(&cond_tokens, &o.unconsumed),
+                        ));
                     }
                     continue;
                 }
@@ -10246,17 +10390,45 @@ impl Evaluator {
                 Signal::Yield(_) => return Ok(o),
             }
         }
-        Ok(Outcome::normal(Value::Null))
+        // §6.2:`WHILE` 表达式的值是 `NULL` ⇒ 条件位的令牌挂在这个结果值上。
+        Ok(Outcome::with_unconsumed(Value::Null, cond_tokens))
     }
 
+    /// [SR-011 · 2026-11-30] `FOR` 的**迭代源**读出来的未消费令牌必须随本
+    /// 构造的**结果值**继续(§6.3 + §8.6.3「读入其它任何位置 → 由接收方
+    /// 承担」)⇒ 此前它在 [`eval_for_inner`] 里被直接丢掉 ⇒ 它在**到达丢弃点
+    /// 之前**就没了 ⇒ `E0103` 漏报(缺陷形态:
+    /// `LET(a, [ERR("x")]); FOR(x, a, 0);` 一条都不报)。
+    ///
+    /// ⚠ **拆成两层**是为了让**所有**出口(正常结束 / `BREAK` / 体产出 `ERR`
+    ///   / `RETURN` / `YIELD`)都**统一**带上那份令牌 —— 在内层逐个出口补
+    ///   的话,漏一个就是一个新的漏报口子。
     fn eval_for(&mut self, var: &str, iter_expr: &Expr, body: &Expr) -> WlwlResult<Outcome> {
         let iter_val = self.eval_expr(iter_expr)?;
         if iter_val.signal != Signal::None {
             return Ok(iter_val);
         }
+        let Outcome {
+            value: iter_value,
+            signal: _,
+            unconsumed: iter_tokens,
+        } = iter_val;
+        let out = self.eval_for_inner(var, iter_value, iter_expr.span(), body);
+        let mut o = out?;
+        o.unconsumed = union_unconsumed(&iter_tokens, &o.unconsumed);
+        Ok(o)
+    }
+
+    fn eval_for_inner(
+        &mut self,
+        var: &str,
+        iter_value: Value,
+        iter_span: &Span,
+        body: &Expr,
+    ) -> WlwlResult<Outcome> {
         // Bind the loop variable in a fresh scope.
         self.env.push_scope();
-        let outcome = match iter_val.value {
+        let outcome = match iter_value {
             Value::Array(items) => {
                 for item in items {
                     self.env.set_local(var, item);
@@ -10394,7 +10566,7 @@ impl Evaluator {
                         "FOR expects an iterable (array/dict/string), got {}",
                         type_name(&other)
                     ),
-                    iter_expr.span().clone(),
+                    iter_span.clone(),
                 ));
             }
         };
@@ -10446,6 +10618,15 @@ impl Evaluator {
         }
         let Expr::Var(n, _) = arg else { return None };
         if !self.acc_active.iter().any(|a| a == n) {
+            return None;
+        }
+        // ⚠ [SR-009 · 2026-11-30] **防御性对齐**:名字被用户绑定**遮蔽**时
+        //   不能用共享通道 —— 那时拿到 cell 的不是内建,而是用户的函数,
+        //   它可以把 cell 存到别处 ⇒ 累加器的原地改会被看到。正常路径给的
+        //   是**克隆**出来的 cell ⇒ 写时复制保证互不影响 ⇒ 语义安全
+        //   (只是优化失效,退化成今天的行为)。
+        //   ⇒ 与字典版 `acc_dict_share` 的同款检查**逐字同构**。
+        if self.env.get(callee).is_some() {
             return None;
         }
         match self.env.get(n) {
@@ -12485,6 +12666,16 @@ impl Evaluator {
         // ≤10% overhead in strict mode, which a top-level compare
         // comfortably meets. Failures raise E0033 (Phase E1) and do
         // NOT mutate any state.
+        //
+        // ⚠ [SR-010 · 2026-11-30] **安全的数值放宽**:`INTEGER` 满足 `FLOAT`
+        //   注解(运行期的 silent upcast 接受它)。规范 §5.2.1 镜像 723 明写:
+        //   「结构一致 + **安全的数值放宽**:`INTEGER` 满足 `FLOAT`(运行期的
+        //   silent upcast 接受它,**静态层的判定必须一致**,否则会拒掉运行期
+        //   认为合法的程序)」;`ADR-0010` §Decision 亦明写「`INTEGER → FLOAT`
+        //   (silent upcast, **even under strict**)」⇒ 此前这一层是**纯字符串
+        //   比较**(`expected != actual`)⇒ 拒掉了运行期认为合法的程序。
+        //   ⚠ **反方向不放宽**:`FLOAT` 实参**不**满足 `INTEGER` 注解
+        //   (会丢小数)⇒ 仍报 E0033。
         if self.strict_types {
             for (p, v) in params.iter().zip(arg_values.iter()) {
                 let Some(ann) = p.type_annotation.as_ref() else {
@@ -12492,7 +12683,11 @@ impl Evaluator {
                 };
                 let expected = ann.text.to_ascii_uppercase();
                 let actual = value_type_name(v).to_string();
-                if expected != actual {
+                // ⚠ 放宽只认**一个**方向:`INTEGER` → `FLOAT`。
+                //   (`value_type_name` 只对 `Value::Integer` 给 `"INTEGER"`
+                //   ⇒ `actual == "INTEGER"` 已经蕴含「值是整数」。)
+                let widened = expected == "FLOAT" && actual == "INTEGER";
+                if expected != actual && !widened {
                     let arg_loc = Location {
                         file: span.file.clone(),
                         line: span.line_start,
@@ -13218,6 +13413,17 @@ impl Evaluator {
             (Value::Null, Value::Null) => true,
             (Value::Integer(x), Value::Integer(y)) => x == y,
             (Value::Float(x), Value::Float(y)) => x == y,
+            // ⚠ [SR-012 · 2026-11-30] **跨型数值**(规范 §2.4 镜像 467:
+            //   「数字跨类型比较:`==(1, 1.0)` 为 `TRUE`」)。
+            //   规范 §7.2 镜像 831 明写:字面量模式**按 §2.4 相等匹配** ⇒
+            //   模式里的 `1` 必须能匹配值 `1.0`(反之亦然)。
+            //   ⚠ 此前这两条**不存在** ⇒ `MATCH(1.0, [[1, "int"]], "default")`
+            //     落到 default,而同一程序里 `==(1, 1.0)` 是 `TRUE`
+            //     ⇒ 自相矛盾;`LET([1, x], [1.0, 2])` 报 `E0026`。
+            //   ⚠ 口径与 `wlwl_value::values_equal`(`==` 的实现)**逐字相同**
+            //     (`i64 → f64` 的 silent upcast)⇒ 模式匹配与 `==` 不会分叉。
+            (Value::Integer(x), Value::Float(y)) => (*x as f64) == *y,
+            (Value::Float(x), Value::Integer(y)) => *x == (*y as f64),
             (Value::Boolean(x), Value::Boolean(y)) => x == y,
             (Value::String(x), Value::String(y)) => x == y,
             _ => false,
@@ -13274,7 +13480,17 @@ impl Evaluator {
                 if result.signal != Signal::None {
                     return Ok(result);
                 }
-                return Ok(Outcome::with_unconsumed(result.value, result.unconsumed));
+                // ⚠ [SR-011 · 2026-11-30] 待匹配值的未消费集合里**没被分发
+                //   出去**的那部分(典型:命中臂**没有绑定** —— 通配符不建立
+                //   绑定 ⇒ 没有接收方)⇒ 必须转给本构造的**结果值**
+                //   (§8.6.3)⇒ 否则它在到达丢弃点之前就没了 ⇒ `E0103` 漏报
+                //   (缺陷形态:`LET(a, [ERR("x")]); MATCH(a, [[_, 0]], 9);`)。
+                let distributed: UnconsumedErrs = bound_sets.iter().flatten().cloned().collect();
+                let remainder = unconsumed_remainder(&v.unconsumed, &distributed);
+                return Ok(Outcome::with_unconsumed(
+                    result.value,
+                    union_unconsumed(&result.unconsumed, &remainder),
+                ));
             }
         }
         // 3b. No match -- evaluate the (synthesized-when-omitted)
@@ -13284,7 +13500,13 @@ impl Evaluator {
         if r.signal != Signal::None {
             return Ok(r);
         }
-        Ok(Outcome::with_unconsumed(r.value, r.unconsumed))
+        // ⚠ [SR-011] 待匹配值读出来的未消费集合 ⇒ 转给 default 臂的**结果值**
+        //   (§8.6.3)⇒ 否则它在到达丢弃点之前就没了 ⇒ `E0103` 漏报(缺陷形态:
+        //   `LET(a, [ERR("x")]); MATCH(a, [[2, 0]], 9);`)。
+        Ok(Outcome::with_unconsumed(
+            r.value,
+            union_unconsumed(&v.unconsumed, &r.unconsumed),
+        ))
     }
 
     /// Attempt to match `value` against `pattern`. On success, every
@@ -19913,6 +20135,30 @@ entry = "main.wll"
             run(r###"LEN(["a": 1, "b": 2]);"###).unwrap(),
             Value::Integer(2)
         );
+    }
+
+    /// [SR-009 · 2026-11-30] 累加器 cell 的 `LEN` 必须与普通数组 / 字符串
+    /// **逐字相同** —— 缺这一臂时它报 `E0030: LEN: expected
+    /// string/array/dict, got array`(**文案自相矛盾**:说期待 array、又报
+    /// got array)。
+    ///
+    /// ⚠ 这一臂**当前从用户代码不可达**(数组累加器的逃逸分析把累加器的
+    ///   任何其它出现都判否 ⇒ 用户读不到 cell)⇒ 这条是**防御性**的
+    ///   单元级守卫 —— 与字典版的 `DictCell` 臂同款(那一臂可达:字典
+    ///   累加器的只读内建白名单里有 `LEN`)。
+    #[test]
+    fn builtin_len_on_accumulator_cells_matches_the_plain_forms() {
+        let arr_cell = Value::Cell(wlwl_value::CellVec::new(vec![
+            Value::Integer(1),
+            Value::Integer(2),
+            Value::Integer(3),
+        ]));
+        let out = builtin_len(&mut Evaluator::new(), vec![arr_cell]).expect("LEN of an array cell");
+        assert_eq!(out.value, Value::Integer(3));
+
+        let str_cell = Value::CellStr(wlwl_value::CellStr::new("hello".to_string()));
+        let out = builtin_len(&mut Evaluator::new(), vec![str_cell]).expect("LEN of a string cell");
+        assert_eq!(out.value, Value::Integer(5));
     }
 
     #[test]
