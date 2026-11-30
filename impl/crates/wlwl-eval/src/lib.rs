@@ -6177,6 +6177,15 @@ fn channel_rendezvous_stall_message(
     )
 }
 
+// ─────────────────────────────────────────────────────────────────────
+// [SR-014] 取消扫描的**调用点**（并发册 §17.8「每轮调度前扫描待取消标记」）
+// ─────────────────────────────────────────────────────────────────────
+//
+// ⚠ 扫描器的**实现**在 runtime 侧（`Scheduler::scan_pending_cancellations`，
+//   §17.8 + 附录 H.4.3：把「已置 `cancel_requested` 且未终态且正停泊」的任务
+//   **转成终态**、**清空它的等待登记**、`wake_dependents`）。
+// ⇒ 本文件（求值侧）只负责**在每轮调度前调用它**，以及**复查**被取消的目标。
+
 /// [项目扩展 / G-13] 截止时间到点时的**超时值**。
 ///
 /// 形状：`ERR([kind: "Timeout"])` —— 与 `ERR(kind="ChannelClosed")` 同族：
@@ -6790,7 +6799,9 @@ fn is_err_consumer(name: &str) -> bool {
 // ⚠ **`ERR_CONSUMER_REGISTRY` 不是这张表** —— 前者回答「哪些构造**不**触发
 // §8.2 的透明传播」,后者回答「哪些构造**取走**载荷」。两者不是同一件事:
 //
-//   * `==` / `!=` / `IF` / `&&` / `||` 在注册表里,但**都不是**取走型;
+//   * `IF` / `&&` / `||` 在注册表里,但**都不是**取走型;
+//   * `==` / `!=` **不在**注册表里（它们按 §9.2 **必须**透传 `ERR`）——
+//     即便如此,它们**也不是**取走型;
 //   * `TYPE` / `BOOL` 在注册表里,却是**观察型**。
 //
 // 规范 §8.6.1 的两分法 + §8.6.3 的「特判」合成下面两张表。
@@ -11797,8 +11808,17 @@ impl Evaluator {
     /// Drain the run queue (plan §5.1.1 `run_until_idle`).
     fn scheduler_run_until_idle(&mut self, span: &Span) -> WlwlResult<()> {
         loop {
+            // [SR-014] §17.8「**每轮调度前**扫描待取消标记」——
+            //   挂起中的任务被 `TASK_CANCEL` 后只有标志、没有观察者 ⇒
+            //   扫描把它转成终态（清等待登记 + `wake_dependents`）。
+            self.scheduler.scan_pending_cancellations();
             while let Some(id) = self.scheduler.take_next() {
                 self.run_one_task(id, span)?;
+            }
+            // [SR-014] 排干期间可能有任务发起 `TASK_CANCEL` ⇒ 本轮收尾再扫
+            //   一次（否则「排干 ⇒ 直接退出循环」这条路径上看不见它）。
+            if !self.scheduler.scan_pending_cancellations().is_empty() {
+                continue;
             }
             // [v0.12.0] ⓪ **先**处理两类「到点」——它们与「等什么」无关:
             //   * **截止时间**到期 ⇒ 等待**失败** ⇒ 置 `timed_out`;
@@ -11829,6 +11849,18 @@ impl Evaluator {
                 //   连接）—— 这里退出就会把挂起的任务丢下。
                 //   ⇒ 继续等（就绪事件一到就醒）。
                 self.pump_socket_readiness(50);
+                // [SR-015 / ③] **就绪泵的出口** —— 作用域退出这一格必须**有出口**：
+                //   一个「无截止时间」的 socket 等待会把整个程序**永久挂住**
+                //   （§17.1 的「子任务寿命不超过词法 `SCOPE`」要求它**收尾**）。
+                //   ⚠ 判据是**状态**不是墙钟：`readiness_pump_is_stalled()`
+                //   （runtime 侧）判「此刻没有任何可推进的事件」—— 没有人在等、
+                //   运行队列空、没有可运行任务、就绪集合里没有属于本调度器的
+                //   事件 ⇒ 此刻**等下去也不会有任何变化** ⇒ 让作用域退出继续走
+                //   既有的强制清理路径（`force_cancel_scope_children` ⇒ X-24 的
+                //   兜底半）⇒ 程序**能退出**。
+                if self.scheduler.readiness_pump_is_stalled() {
+                    break;
+                }
                 continue;
             }
             // [项目扩展 / B-5] 有任务挂在**异步出站操作**上 ⇒ 等它完成
@@ -11845,6 +11877,11 @@ impl Evaluator {
                 // ⚠ 但异步出站等待是**无限期**的 ⇒ 这里退出就会把挂起的任务丢下。
                 //   ⇒ 继续等（就绪事件一到就醒）。
                 self.pump_async_readiness(50);
+                // [SR-015 / ③] 同上：就绪泵的**出口**（否则一个「无截止时间」的
+                //   异步出站等待会把程序永久挂住）。
+                if self.scheduler.readiness_pump_is_stalled() {
+                    break;
+                }
                 continue;
             }
             break;
@@ -11990,11 +12027,32 @@ impl Evaluator {
             return Ok(());
         }
         loop {
+            // [SR-014] §17.8「**每轮调度前**扫描待取消标记」——
+            //   挂起中的任务被 `TASK_CANCEL` 后**只有标志**、没有观察者 ⇒
+            //   此前它永远等不到被唤醒 ⇒ 这里落到下面报 E0053（规范要的是
+            //   `ERR(kind="Cancelled", task, reason)`）。
+            //   ⇒ 每轮开跑前扫一次：被取消的任务**先**转终态 ⇒ 不会再被运行。
+            let cancelled = self.scheduler.scan_pending_cancellations();
+            if !cancelled.is_empty() && self.scheduler.is_terminal(id) {
+                // 目标本身被扫描置为 `Cancelled` ⇒ 交给 `builtin_await` 的
+                // `Awaited::Cancelled` 分支产出 `ERR(kind="Cancelled")`（复用
+                // 既有的那条产出路径，不另造形状）。
+                return Ok(());
+            }
             while let Some(tid) = self.scheduler.take_next() {
                 self.run_one_task(tid, span)?;
                 if self.scheduler.is_terminal(id) {
                     return Ok(());
                 }
+            }
+            // [SR-014] 排干期间可能有任务发起 `TASK_CANCEL` ⇒ **本轮收尾**再
+            //   扫一次（否则「排干 ⇒ 直接 break」这一条路径上看不见刚发起的
+            //   取消 ⇒ 又落回 E0053）。
+            if !self.scheduler.scan_pending_cancellations().is_empty() {
+                if self.scheduler.is_terminal(id) {
+                    return Ok(());
+                }
+                continue;
             }
             // ⓪ **先**处理两类「到点」——它们与「等什么」无关：
             //   * 截止时间到期（G-13）⇒ 等待**失败** ⇒ 置 `timed_out`；
@@ -12007,19 +12065,29 @@ impl Evaluator {
             if !expired.is_empty() || !woke.is_empty() {
                 continue;
             }
-            // [项目扩展 / G-02] 目标挂在 socket 上 ⇒ **等 I/O 就绪**，不是死锁。
-            // （服务端的 accept 任务就挂在这里：它要一直等下一个连接。）
-            // ⇒ 继续等，别落到下面的 E0053 / E0065 死锁检测。
-            if self.scheduler.task_parked_on_socket(id) {
+            // [SR-016] **全局**口径 —— 与排干循环（`scheduler_run_until_idle`）
+            // **同口径**：只要**还有任何一个** socket 等待方 ⇒ 「等 I/O 就绪」⇒
+            // **不是**死锁 ⇒ 继续等（别落到下面的 E0053 / E0065 死锁检测）。
+            //
+            // ⚠ 修复前这里只看**目标自身**（`task_parked_on_socket(id)`）⇒
+            //   「目标停在通道上、兄弟停在 socket 上」的**服务器常态**会**过早
+            //   放弃** ⇒ 误报 E0053 / E0065。
+            //   规范 §17.1 的 E0053 前提是「目标任务阻塞在通道操作上**且无对端
+            //   可唤醒**」；socket 等待方**可被唤醒**（客户端连上即醒）⇒ 不满足
+            //   那个前提 ⇒ 那个形态里 E0053 是**误报**。
+            //
+            // ⚠ 与排干循环同款：**socket 等待没有截止时间**（服务端的 accept
+            //   循环就在等下一个连接）⇒ 这一支是「等 I/O」而不是「死等」——
+            //   每轮循环都会重新排干运行队列（**别的任务照常跑**）并重新
+            //   pump 就绪队列 ⇒ 就绪事件一到就醒。
+            if self.scheduler.socket_waiter_count() > 0 {
                 self.pump_socket_readiness(50);
                 continue;
             }
-            // [项目扩展 / B-5] 目标挂在**异步出站操作**上 ⇒ 等它完成，不是死锁。
-            //
-            // ⚠ 与 socket 那条**同款**（同族的「宿主挂起」等待）：挂起期间
-            //   **别的任务照常跑**（队列每轮都先排干）⇒ 出站 I/O 不冻结整个
-            //   `SCOPE`。
-            if self.scheduler.task_parked_on_async(id) {
+            // [SR-016] 同上，**异步出站**那一族（`HTTP_REQUEST_ASYNC` /
+            // `PROCESS_RUN_ASYNC`）：等待期间**别的任务照常跑** ⇒ 出站 I/O 不
+            // 冻结整个 `SCOPE`。
+            if self.scheduler.async_waiter_count() > 0 {
                 self.pump_async_readiness(50);
                 continue;
             }
@@ -12068,8 +12136,9 @@ impl Evaluator {
                 })
             });
             let cycle = target_scope.and_then(|scope_idx| {
-                self.scheduler
-                    .detect_deadlock_l1(crate::runtime::ScopeId(scope_idx))
+                // [SR-015] 与「作用域退出」那条路径**共用**同一个判定
+                //   （含 §17.7 的「互为对端不算死锁」排除项）。
+                self.detect_scope_deadlock_l1(crate::runtime::ScopeId(scope_idx))
             });
             if let Some(parked) = cycle {
                 let parked_repr = parked
@@ -12138,6 +12207,27 @@ impl Evaluator {
         id
     }
 
+    /// [SR-015] **同作用域**的 L1 死锁判定（并发册 §17.7）。
+    ///
+    /// §17.7 逐字：「在同一 `SCOPE` 内,当 ≥ 2 个任务阻塞在通道操作上
+    /// (`SEND` / `RECV` 挂起),且不存在任何可推进的对端配对(即运行队列已空、
+    /// 所有等待方都无法被唤醒)时,判定为死锁」。
+    ///
+    /// ⚠ **触发条件是调度器状态**,与「有没有人 `AWAIT`」**无关** ⇒ 这条判定
+    ///   既挂在 `AWAIT` 的驱动循环上（既有行为),也挂在**作用域退出**的路径上
+    ///   （`pop_scope`)—— 后者就是「无人 `AWAIT`」那条盲区。
+    ///
+    /// ⚠ **判据本身只有一份**：`Scheduler::detect_deadlock_l1`（runtime 侧）
+    ///   —— 它已经含 §17.7 的「**互为对端不算死锁**」排除项（同一通道上能配对
+    ///   推进的挂起收发双方先被摘掉）⇒ 本函数只是**两条调用路径共用的入口**，
+    ///   不另写一套判据。
+    fn detect_scope_deadlock_l1(
+        &self,
+        scope_id: crate::runtime::ScopeId,
+    ) -> Option<Vec<crate::runtime::TaskId>> {
+        self.scheduler.detect_deadlock_l1(scope_id)
+    }
+
     /// [v0.7 Phase B5b] Pop the innermost scope after awaiting children.
     /// [v0.7 Phase D-D] The leak detector (plan §3 D7) runs here:
     /// every channel that this scope owned is force-closed. The slot
@@ -12149,6 +12239,55 @@ impl Evaluator {
     /// — for v0.7 we don't recycle the slot, only close it.
     fn pop_scope(&mut self, id: crate::runtime::ScopeId, span: &Span) -> WlwlResult<()> {
         self.scheduler_run_until_idle(span)?;
+        // [SR-015] §17.7 L1 —— **放行之前**做一次同作用域的死锁判定。
+        //
+        // ⚠ **为什么必须放在这里（放行之前）**：本作用域的通道被强关 + 停泊方
+        //   被唤醒（X-24 的「先放行再兜底」）**之后**，那些停泊方**已经不在停泊
+        //   态**了 ⇒ L1 自然不命中 ⇒ 放在放行之后就等于**没判**。
+        //   ⇒ 放在「第一次排干之后、强关之前」这一格：**此刻**运行队列已空、
+        //   停泊方仍是停泊态 ⇒ 正是 §17.7 描述的那个状态。
+        //
+        // ⚠ **为什么不与 X-24 打架**：X-24 讲的是「**非死锁**的作用域退出要
+        //   先放行、再兜底」；而这里命中的是「**真的死锁**」的作用域 —— §17.7
+        //   要求「抛 E0065 并终止(退出码 1)」⇒ 终止，不再走放行。
+        //   非死锁的作用域（本作用域停泊方 < 2 个）**完全不受影响**：判定不
+        //   命中 ⇒ 照旧放行。
+        if let Some(parked) = self.detect_scope_deadlock_l1(id) {
+            let parked_repr = parked
+                .iter()
+                .map(|t| format!("#{}", t.0))
+                .collect::<Vec<_>>()
+                .join(", ");
+            // [v0.9 ADR-0017 §3.4] `strict_deadlock_detect`（缺省 true）⇒ E0065；
+            // 软化档只发 W0065 警告并继续（作用域退出这条路上**没有** `AWAIT`
+            // 可供「再以 E0053 报告」⇒ 软化档在此只警告）。
+            let strict = self
+                .project_manifest()
+                .map(|m| m.strict_deadlock_detect())
+                .unwrap_or(true);
+            if !strict {
+                self.emit_warning(
+                    ErrorCode::W0065,
+                    format!(
+                        "structured-concurrency deadlock detected (L1 soft): \
+                         {} task(s) parked on channel op(s) with no peer to wake them: [{}]",
+                        parked.len(),
+                        parked_repr
+                    ),
+                );
+            } else {
+                return Err(self.diag(
+                    ErrorCode::E0065,
+                    format!(
+                        "structured-concurrency deadlock detected (L1 strict): \
+                         {} task(s) parked on channel op(s) with no peer to wake them: [{}]",
+                        parked.len(),
+                        parked_repr
+                    ),
+                    span.clone(),
+                ));
+            }
+        }
         let owned = self
             .scheduler
             .scopes

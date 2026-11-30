@@ -1,4 +1,4 @@
-## [Unreleased] — 静态审计处置批（P0 三条全清 + P1 十一条修复）
+## [Unreleased] — 静态审计处置批（P0 三条全清 + P1 十五条修复）
 
 > ⚠ 本段是**未发布**的修复批（版本号未定；发版时由业主定版号并同步
 > `impl/Cargo.toml`，本段届时改名）。输入 = 静态审计报告
@@ -124,6 +124,7 @@ sync 握手形态在修复树上同样再停泊，不可用作判据）；单层
 | `cargo test --locked --all-targets --no-fail-fast`（P0 三条修毕全量，2026-11-30） | **140 个 target · 3538 passed / 9 failed**；失败 target 仅 2 个且**全部环境性**（wlwl-error 5 + `stdlib_appendix_a_sync` 4，两守卫刻意要求规范仓检出，CI 已覆盖）⇒ **真失败 0**（+2 target = 本批两份新契约；对比 SR-001 批的 3506：+32 = 两契约 14 例 + common 自检） |
 | `cargo test --locked --all-targets --no-fail-fast`（**P1 修复批全量**，2026-11-30） | **144 个 target · 3639 passed / 9 failed**；失败 target 仅 2 个且**全部环境性**（同上一行）⇒ **真失败 0**（+4 target = lexer/formatter/eval_semantics/format_key_order/sanitize_script_dict_key 五份新契约中三个为新 target；+101 passed 对比 P0 批 3538） |
 | `cargo fmt --all -- --check` / `cargo clippy --locked --workspace --all-targets -- -D warnings`（P1 批） | **0 diff / 0 error** |
+| `cargo test --locked --all-targets --no-fail-fast`（**P1 第二批全量**，2026-12-01） | **146 个 target · 3674 passed / 9 failed**；失败 target 仅 2 个且**全部环境性**（wlwl-error 5 + `stdlib_appendix_a_sync` 4）⇒ **真失败 0**（+2 target = 本批两份新契约 `cancel_scan_contract` / `await_deadlock_contract`） |
 
 ### 八、P1 修复批（2026-11-30 · 多 agent 核实 + 修复）
 
@@ -175,6 +176,55 @@ sync 握手形态在修复树上同样再停泊，不可用作判据）；单层
 | **SR-020**（FFI `len as u32` 截断） | **属实**（按截断值分配、按全量拷贝）但**可达性极低**（需 ≥4 GiB 实参 JSON；ABI 本身只表达 u32） | 建议 **降 P2**；修法 = 分配前判 `len > u32::MAX-1` ⇒ E0030（1 行 + 1 契约） |
 | **SR-021**（DLL 依赖项搜索顺序） | **部分属实**：`LOAD_WITH_ALTERED_SEARCH_PATH` **不覆盖依赖项** ⇒ CWD/PATH 仍在（`VCRUNTIME140.dll` 是真实目标）；注释「CWD 劫持不了」不实 | 建议 **降 P2**；修法 = 改 `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR \| SEARCH_SYSTEM32` + 旧系统回退；**注释必改** |
 | **SR-013 / SR-014 / SR-015 / SR-016**（`==` 的 ERR 透传 / 取消扫描 / 死锁检测盲区 / AWAIT 过早放弃） | ⚠ **核实未完成**（负责的 agent 撞上 Token Plan 用量上限中断） | **保持待核实**，下一轮重跑核实 |
+
+
+### 九、P1 第二批（2026-11-30 · 错误模型与并发面 · 双 agent 并行）
+
+> **核实先行**：SR-013~016 上一轮**核实未完成**（agent 撞 Token Plan 用量上限）⇒ 本轮重跑核实（静态读码 + 现成二进制动态复现），结论如下：**SR-013 不属实**（审计前提有误），**SR-014/015/016 属实**且**机制已被规范钉死**（§17.8 取消扫描行 + 附录 H.4.3；§17.7 L1 严格态；§17.1「无对端可唤醒」）⇒ **不需改规范**。
+
+#### 九之一、SR-013｜`==`/`!=` 对 `ERR` 返回布尔 —— ❌ **不属实（不改实现）**
+
+审计报告的前提「实现把 `==` 放进消费者注册表跳过透明短路」与实现**不符**：`ERR_CONSUMER_REGISTRY`（`lib.rs`）**不含** `==`/`!=` ⇒ 它们走 `eval_call` 的通用 ERR 短路 ⇒ `builtin_eq`/`builtin_ne` 在 ERR 实参下**不可达**。
+
+**实测（缺陷读数不存在）**：`TYPE(==(ERR("x"),1))` = **`RESULT`**（不是 BOOLEAN）；`==(ERR("x"),ERR("x"))` 同样透传；末条形按 §8.5 报 **E0102 逃逸**（exit 1）⇒ 符合 §2.4（镜像 472）「任一操作数为 `ERR` 变体时,比较函数**不**求布尔,而是透明传播该 `ERR`」。
+
+⚠ **仅余注释矛盾**：`:6729` 说 `==`/`!=`「不在注册表」、`:6790` 说「在注册表里」⇒ 已订正（**只改注释，不改行为**）。
+
+#### 九之二、SR-014｜§17.8「每轮调度前取消扫描」缺失 —— ✅ 已修
+
+**缺陷**：挂起中被 `TASK_CANCEL` 的任务只置 `cancel_requested`、永不被观察 ⇒ 父 `AWAIT` 得 **E0053「no peer task available to wake it (deadlock)」**（而非规范要的 `ERR(kind="Cancelled")`）。
+
+**修复**：新增 `Scheduler::scan_pending_cancellations()`（`runtime.rs`）——真扫描「已置 `cancel_requested` 且未终态」的停泊任务：清通道等待登记 + 置 Cancelled + `wake_dependents`；接线到**每轮调度前**（AWAIT 驱动循环 + 排干循环）⇒ AWAIT 复查 `is_terminal` ⇒ 落进 `builtin_await` **既有的** `Awaited::Cancelled` 臂（未自创形状）。⚠ **不动** `AwaitingChild` 停泊（X-02a/X-02b）与 SHIELD 推迟（X-02）。
+
+#### 九之三、SR-015｜无人 `AWAIT` 的死锁不报 E0065 —— ✅ 已修
+
+**缺陷**：L1 检测的唯一调用点在 AWAIT 驱动循环内 ⇒ 作用域退出路径（`pop_scope` → `scheduler_run_until_idle`）从不判定 ⇒ 同 scope 两个兄弟各停泊在通道、**无人 AWAIT** ⇒ 静默 exit 0、无 E0065（规范 §17.7 L1 严格态要求抛 E0065 并终止，exit 1）。
+
+**修复**：① L1 检测补 §17.7 的「**同一通道上互为对端不算死锁**」排除（**复用** `channel.rs` 的 `try_pair_send`/`try_pair_recv`，零副作用、未另写判定）；② `pop_scope` 内加同 scope 的 L1 判定，放在「第一次排干**之后**、强关通道**之前**」⇒ **不与 X-24「先放行再兜底」打架**（放行后停泊方已不在停泊态 ⇒ L1 自然不命中）。
+
+#### 九之四、SR-016｜AWAIT 在 socket/async 停泊兄弟存在时过早放弃 ⇒ 误报 E0053 —— ✅ 已修
+
+**缺陷**：AWAIT 驱动循环只看**目标自身**是否停泊在 socket/async，而排干循环用**全局**等待者数 ⇒ 服务器形态（worker 停泊通道 + server 停泊 socket）下提前 break ⇒ 误报 E0053（实测含**真实客户端连接**：连接已建立、server 也能发值，却已放弃）。
+
+**修复**：两个分支改用**全局** `socket_waiter_count()` / `async_waiter_count()`（与排干循环字面同款）⇒ 一条判据两处循环不漂移。⚠ **取舍**：原本靠 E0053 快速失败的程序改为**等 socket 事件**（socket 等待方可被唤醒 ⇒ 不满足 §17.1 的 E0053 前提）。
+
+#### 九之五、新发现（核实 agent 实测）｜作用域退出清理无限等待并吞掉已算出的诊断 —— ✅ 已修
+
+**缺陷**：`pop_scope` → `scheduler_run_until_idle` → socket 就绪泵在 `socket_waiter_count() > 0` 时**无限循环** ⇒ 作用域内有**无截止时间**的 socket 等待时程序**永不退出**（实测 30 s 超时挂死），且异常展开途中已算出的诊断（如 E0053）**从未打印**。
+
+**修复**：`runtime.rs` 新增 `readiness_pump_is_stalled()`（**纯状态判据**，无墙钟：`awaiting_targets` 空 ∧ run_queue 空 ∧ 无 Pending/Running ∧ `pending_ready` 空 ∧ 宿主就绪集合中无本调度器的事件）⇒ 泵停 ⇒ drain 继续走 `force_cancel_scope_children`（X-24 兜底半）⇒ 程序能退出且诊断能被打印。
+
+#### 九之六、新契约与门禁
+
+| 项 | 读数 |
+|---|---|
+| `impl/crates/wlwl-eval/tests/cancel_scan_contract.rs` | **19 例**（行为 5：停泊子任务被取消⇒`ERR(kind="Cancelled")`、Pending 对照、SHIELD 推迟不误取消、无截止时间 socket 等待能退出、诊断不被吞；机制 5：清通道登记 / 不动 SHIELD / 不动 AwaitingChild / L1 互为对端排除 / 泵判据是状态制） |
+| `impl/crates/wlwl-eval/tests/await_deadlock_contract.rs` | **7 例**（无人 AWAIT⇒E0065、带 AWAIT⇒E0065 不回归、单挂起⇒E0053 不误报、纯 YIELD 链不报死锁、互为对端不报、取消扫描⇒Cancelled、socket 兄弟在场时 AWAIT 正常等待） |
+| `cargo test --locked -p wlwl-eval --lib` | **922 passed / 0 failed** |
+| `cargo fmt --all -- --check` / `cargo clippy --locked --workspace --all-targets -- -D warnings` | **0 diff / 0 error** |
+| 负向验证 | 逐条改回缺陷形态 ⇒ 对应用例**必红** ⇒ 复原后绿（① 关扫描⇒E0053 ② 关对端排除⇒L1 用例红 ③ socket 分支改回目标自身⇒E0053 ④ 删 pop_scope 的 L1⇒漏报读数复现 ⑤ 关泵判据⇒挂死超时） |
+
+⚠ **残留角（已登记，本批不修）**：`readiness_pump_is_stalled()` 要求 `awaiting_targets` 为空 ⇒ 若作用域退出发生在**被 AWAIT 驱动的任务体内**，泵出口不触发 ⇒ 该角仍可能久等。
 
 
 ## [v0.12.1] — 2026-11-01（**正式版** · 第三方独立审计落地批 · **五处行为破坏性变更**）

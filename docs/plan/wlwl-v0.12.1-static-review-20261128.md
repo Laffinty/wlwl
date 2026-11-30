@@ -157,14 +157,18 @@
 ### 错误模型（A3）
 
 **SR-013**｜`==` / `!=` 对 `ERR` 操作数返回布尔而非透传该 ERR（令牌半边对、值形状半边缺）—— `lib.rs:7280-7288`（`builtin_eq`/`builtin_ne` 直接 `values_equal` 返回 Boolean）。语言册 §2.4 明文「任一操作数为 `ERR` 变体时，比较函数**不求布尔**，而是透明传播该 `ERR`」；§8.3 同。实现把 `==` 放进消费者注册表跳过透明短路，只落了令牌转移（`e0103_contract` 的 s861 用例只钉令牌）⇒ `TYPE(==(ERR("x"),1))` = `"BOOLEAN"`、`==(ERR("x"),ERR("x"))` = `TRUE`，规范要求两者都是那个 ERR 本身。`:6792` 的注释自己引用了 §2.4 —— 属「读到了、只做了一半」。修法：两内建入口先判 `Value::Err` 操作数，命中即透传；补值形状契约。**确认**。
+  - ❌ **核实结论：不属实（2026-11-30）** —— 本条的前提「`==` 在消费者注册表里」与实现**不符**：注册表（`lib.rs` 的 `ERR_CONSUMER_REGISTRY`）**不含** `==`/`!=` ⇒ 它们走 `eval_call` 的通用 ERR 短路 ⇒ `builtin_eq` 在 ERR 实参下**不可达**。实测：`TYPE(==(ERR("x"),1))` = **`RESULT`**（不是 BOOLEAN）、末条形按 §8.5 报 **E0102 逃逸** ⇒ 符合 §2.4（镜像 472）「不求布尔，而是透明传播」。⚠ 仅余**注释矛盾**（:6729 说「不在注册表」、:6790 说「在注册表里」）⇒ 已随本批订正注释。**实现不需要改**。
 
 ### 并发（A4）
 
 **SR-014**｜§17.8「每轮调度前取消扫描」缺失：挂起中被 `TASK_CANCEL` 的任务不生效 —— `impl/crates/wlwl-eval/src/runtime.rs:743-750`（`dispatch_cancellations` 只清 run_queue）、`lib.rs:11119-11136`（取消检查仅覆盖进入运行的任务）。对 Suspended 目标只置 `cancel_requested`、不入队 ⇒ 标志永不被观察；`AWAIT` 驱动循环空转后报 `E0053` 而非规范要的 `ERR(kind="Cancelled", task, reason)`。修法：调度空转点扫描「`cancel_requested && Suspended(通道停泊)`」的任务 ⇒ 转 Cancelled + 清等待登记 + `wake_dependents`。**确认**。
+  - ✅ **已修（2026-11-30）**：新增 `Scheduler::scan_pending_cancellations()`（`runtime.rs`）——真扫描「已置 `cancel_requested` 且未终态」的停泊任务：清通道等待登记 + 置 Cancelled + `wake_dependents`；接线到每轮调度前（AWAIT 驱动循环 + 排干循环）⇒ 父 `AWAIT` 改得 `ERR(kind="Cancelled")`（复用 `builtin_await` 既有的 `Awaited::Cancelled` 臂）。⚠ 不动 `AwaitingChild` 停泊（X-02a/X-02b）与 SHIELD 推迟（X-02）。
 
 **SR-015**｜无人 `AWAIT` 的同作用域通道死锁不报 E0065 —— `lib.rs:11874-11933`（L1 检测唯一调用点在 AWAIT 驱动循环内）。§17.7 严格态要求死锁抛 E0065 并终止（exit 1）；若死锁兄弟无人 AWAIT，`pop_scope` 排干后直接硬取消 ⇒ 程序 exit 0，E0065 不可达。修法：`scheduler_run_until_idle` 空转退出前对每个含停泊任务的作用域跑一次 L1。**确认**。
+  - ✅ **已修（2026-11-30）**：① L1 检测补 §17.7 的「互为对端不算死锁」排除（复用 `channel.rs` 的 `try_pair_send`/`try_pair_recv`，零副作用）；② `pop_scope` 内加同 scope 的 L1 判定（第一次排干**之后**、强关通道**之前** ⇒ 不与 X-24「先放行再兜底」打架）⇒ 无人 `AWAIT` 的死锁现在报 **E0065**、exit 1。
 
 **SR-016**｜AWAIT 驱动循环在「同作用域仍有 socket/async 停泊兄弟」时过早放弃 ⇒ 误报 E0053 —— `lib.rs:11828-11864`（socket/async 分支只检查目标自身是否停泊）。服务器常态（worker `RECV(ch)` 等连接 handler 喂值）下循环不 pump 就绪队列直接 break；与排干循环的 `socket_waiter_count() > 0` 口径不一致。修法：目标非 socket/async 停泊时，若存在任意等待者则 pump 后 continue。**确认（代码路径）；建议服务器型夹具复证**。
+  - ✅ **已修（2026-11-30）**：AWAIT 驱动循环的 socket/async 分支由「只看目标自身」改为**全局** `socket_waiter_count()/async_waiter_count()`（与排干循环字面同款）⇒ 服务器形态（worker 停泊通道 + server 停泊 socket）不再误报 E0053。⚠ 取舍：原本靠 E0053 快速失败的程序改为**等 socket 事件**（socket 等待方可被唤醒 ⇒ 不满足 §17.1 的 E0053 前提）。
 
 ### 标准库核心面（A6）
 
