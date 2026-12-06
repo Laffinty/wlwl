@@ -243,7 +243,7 @@ sync 握手形态在修复树上同样再停泊，不可用作判据）；单层
 
 **账目回填**：报告新增 **§11.0 进度总表**（三批 + P2 逐项状态，取代原文「三批均需业主裁决后动工」的过期口径）；回填 **SR-027**（P2，2026-11-30 已随「SR-007b」落地，此前**漏标**）；`docs/plan/README.md` 的状态列同步。
 
-⚠ **同族未修（本批范围外，待裁决）**：`wlwl-std/src/text.rs:72-74`（SR-050 同款过期断言）· `wlwl-types/src/diag.rs:30-31` 与 `wlwl-cli/src/lsp.rs:179`（SR-038 同款「未定义名字由 parser `lint` 报 `W0001`」）· `wlwl-value/src/lib.rs:997-1001` / `:1028` / `:1054`（SR-046 同款 `E0095` 措辞）。
+**同族第二批（2026-12-06，零行为改动）**：上一批登记的同族残留已全部收口 —— SR-050 族 `wlwl-std/src/text.rs:72-75`（`NFKC` / `CASE_FOLD` / `STRIP_INVISIBLE`）· SR-038 族 **3 处**（`wlwl-types/src/diag.rs:30-32`、`wlwl-types/src/check.rs:17-18`、`wlwl-cli/src/lsp.rs:178-182`）· SR-046 族 `wlwl-value/src/lib.rs` 的 `ThisToken` 三处 `E0095` 措辞（`:1001` / `:1028` / `:1054` → `E0032`）。⚠ SR-038 族实测比初报**多一处**（`wlwl-types/src/check.rs`）。**门禁（第二批后复跑）**：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --workspace --all-targets -- -D warnings` **0 error**。
 
 **门禁（2026-12-06 实测）**：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --workspace --all-targets -- -D warnings` **0 error**。本批**不触碰任何可观察行为**（纯注释/文案），全量测试读数见本节末的补记。
 

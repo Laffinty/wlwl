@@ -70,9 +70,11 @@ pub static SPEC: ModuleSpec = ModuleSpec {
         // **故意不同**的两件事 —— §12.4 的对比表钉死了那个差异。
         ("TO_INT", to_int as StdFn),
         // ── [W-24 / v0.12.1] 匹配前归一化三件套 ──────────────────────
-        // ⚠ **附录 A 抄件尚未同步** ⇒ `check-appendix-a` 与
-        // `stdlib_appendix_a_sync` 会红(表体多出这三行)—— 那是集成者
-        // 收口时要做的,不是本项的锅。
+        // ⚠ [SR-050 同族 · 2026-12-06] 原注「附录 A 抄件尚未同步 ⇒ 守卫会红」
+        // **已过期**:这三员随 v1.0.4 的 **D-21**(公共面扩充 58 员)落表,附录 A
+        // 抄件已同步,`check-appendix-a` / `stdlib_appendix_a_sync` 在 CI 全绿
+        // (本机未检出规范仓时后者按设计 panic、**无回落**)—— 别照旧注去「修」
+        // 已经绿的守卫。
         ("NFKC", nfkc as StdFn),
         ("CASE_FOLD", case_fold as StdFn),
         ("STRIP_INVISIBLE", strip_invisible as StdFn),

@@ -176,10 +176,15 @@ impl Server {
                     diags.push(warning_to_diagnostic(w, &path.to_string_lossy()));
                 }
                 // **lint 这一路也要走**:`run_file` 报的 `W0010` / `W0011` /
-                // `W0012` / `W0001` 来自 `wlwl_parser::lint`,不是
+                // `W0012` 来自 `wlwl_parser::lint`,不是
                 // `parse_with_warnings`。漏掉它,LSP 的划线就会比
                 // `wlwl check` 少 —— 那正是「同一份口径」这句话最不能
                 // 破的地方。
+                // ⚠ [SR-038 同族 · 2026-12-06] 原注把 `W0001` 也列在这里 ——
+                // 与实现不符:`lint` **不发** `W0001`;它来自下面
+                // `collect_static_diagnostics` 里的**清单体检**(`load_features`:
+                // 清单不可用 / `[features]` 未知键 / 值形状非法,位置 `0:0`),
+                // 那一条 LSP 本来就走 ⇒ 口径不缺,只是出处写错了。
                 for w in wlwl_parser::lint(&ast) {
                     diags.push(warning_to_diagnostic(&w, &path.to_string_lossy()));
                 }

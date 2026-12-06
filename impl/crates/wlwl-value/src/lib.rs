@@ -998,7 +998,11 @@ pub struct ClassEntry {
 /// "linear capability" rule: each method body has exactly ONE
 /// opportunity to call `THIS`. The first call flips `moved`
 /// from `false` to `true`; the second call observes `moved ==
-/// true` and raises E0095 ("linear value used after move").
+/// true` and raises `E0032` ("linear value used after move").
+///
+/// ⚠ [SR-046 同族 · 2026-12-06] 此处原写 `E0095` —— 与实现不符:
+/// `E0095` / `E0096` 是 `wlwl-error` 里的**保留码**,运行期不发射;
+/// 线性 `THIS` 的全部违例(含重复消费)按规范 §15.2 走 `E0032`。
 ///
 /// This is the v0.9.0 minimal "linear" model — stronger than
 /// "freely aliasable" but weaker than Rust's compile-time
@@ -1025,7 +1029,7 @@ impl ThisToken {
     ///
     /// Returns `Ok(())` for the first call (caller may now
     /// bind / forward the linear reference), `Err(AlreadyMoved)`
-    /// for any subsequent call (caller raises E0095 with the
+    /// for any subsequent call (caller raises `E0032` with the
     /// `AlreadyMoved` variant as the source of truth — the
     /// `Result<(), ()>` shape would otherwise trip clippy's
     /// `result_unit_err` lint, and using a named enum keeps
@@ -1051,7 +1055,7 @@ impl ThisToken {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThisTokenError {
     /// First `THIS()` call within the method body already
-    /// consumed the capability; subsequent reads raise E0095.
+    /// consumed the capability; subsequent reads raise `E0032`.
     AlreadyMoved,
 }
 
