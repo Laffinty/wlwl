@@ -4081,7 +4081,8 @@ fn builtin_call_method(ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outco
 ///     for `GET_PROP` / `SET_PROP` (Step 9a-5). The first
 ///     member whose key is `"init"` becomes the constructor
 ///     closure; arity for that closure is checked at `NEW`
-///     time (E0051).
+///     time (E0050, spec §13.1 — 元数不符是 `E0050`;`E0051` 是
+///     CALL_METHOD 的会话类型违例,与 `NEW` 无关)。
 ///
 /// Step 9a-2 only ships the constructor + parent-chain cycle
 /// check + member-to-init classification. The `THIS` builtin
@@ -4272,7 +4273,7 @@ fn builtin_class(ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
 ///   * `args...`: forwarded to `cls.init` after `self`. Arity
 ///     is checked against `cls.init.params.len()` (which
 ///     includes the implicit `self` first parameter); mismatch
-///     raises E0051. When `cls.init` is `None`, `NEW` returns
+///     raises E0050 (spec §13.1). When `cls.init` is `None`, `NEW` returns
 ///     a fresh instance without invoking any constructor — this
 ///     matches the spec §13 "no init = empty instance" rule
 ///     and is what enables `class-with-only-static-members`
@@ -4433,30 +4434,22 @@ fn builtin_new(ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
 /// closure. Outside a method body the field is `None` and
 /// `THIS` raises E0032 ("THIS used outside a method body").
 ///
-/// Linear semantics (v0.9 minimal): the first `THIS()` call
+/// Linear semantics (spec §15.2): the first `THIS()` call
 /// inside a method body succeeds and atomically flips
 /// `instance.this_token.moved` from `false` to `true`. Any
-/// subsequent `THIS()` call within the same body observes
-/// `moved == true` and raises E0095 ("linear value used
-/// after move"). When the body returns, the next method
-/// invocation on the same instance starts fresh (the token
-/// belongs to the instance, not the body — a fresh method
-/// call resets the consumed flag by recreating the token, or
-/// simply by reading `moved` without flipping).
+/// subsequent `THIS()` call **within the same method
+/// invocation** observes `moved == true` and raises `E0032`
+/// ("linear value used after move"). When the body returns,
+/// the next method invocation on the same instance starts
+/// fresh.
 ///
-/// Implementation note: the "reset on body return" semantics
-/// are NOT achieved by clearing `moved` at body exit (that
-/// would let two `THIS` calls in *different* method bodies
-/// silently work, hiding a real bug). Instead the runtime
-/// semantics are: `moved` is *per-instance* and persists
-/// across method calls on the same instance, so two methods
-/// each calling `THIS` once will trip E0095 on the second
-/// method. That's the strict linear interpretation; the
-/// user-friendly "one per method body" semantics require
-/// resetting the token per body, which lands in 9a-5 (where
-/// `call_value_with_receiver` already saves + restores the
-/// previous `current_method_instance` — extending that to
-/// also reset `moved` per body is a small change there).
+/// ⚠ [SR-046 · 2026-12-06] 本段原注释写的是「`moved` 按实例持久、跨方法调用
+/// 不重置,每方法体重置留给 9a-5」—— 与实现**相反**:`call_value_with_receiver`
+/// (本文件 `this_token_frame` 一段)在**进入**方法体时把 `moved` 置 `false`、
+/// **返回**时还原成 `prev_moved` ⇒ 消费记号的粒度是**一次方法调用**,不是实例。
+/// 规范 §15.2 同款:「**同一次方法调用内**的再次求值 → `E0032`」。
+/// `E0095` / `E0096` 是 `wlwl-error` 里的**保留码**,运行期不发射(见
+/// `wlwl-error/src/lib.rs` 的 `E0095` 行注释);本文件此前的 `E0095` 措辞已订正。
 fn builtin_this(ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
     use wlwl_ast::Span as AstSpan;
     let diag_span = ev.current_span.clone().unwrap_or_else(AstSpan::dummy);
@@ -6597,7 +6590,8 @@ fn resolve_builtin(name: &str) -> Option<BuiltinFn> {
         // currently-active method receiver (set by
         // `call_value_with_receiver`) and atomically marks its
         // `this_token.moved = true`. The second `THIS()` call
-        // within the same method body raises E0095; calling
+        // within the same method invocation raises E0032
+        // (E0095 is a reserved code, never emitted); calling
         // `THIS` outside a method body raises E0032.
         "THIS" => Some(builtin_this),
         "MODULE_REF" => Some(builtin_module_ref),
@@ -27121,7 +27115,7 @@ entry = "main.wll"
     //   * CLASS(name, parent, members) → Value::Class
     //   * NEW(cls, args...) → Value::Instance
     //
-    // E0050 (inheritance cycle) and E0051 (NEW arity mismatch)
+    // E0050 (inheritance cycle) and E0050 (NEW arity mismatch)
     // activate here. The `THIS` builtin is still NOT registered
     // — calling `THIS` inside `init` raises E0020 (undefined
     // name), which is the intentional contract for 9a-2; Step
@@ -27287,7 +27281,7 @@ entry = "main.wll"
     fn v09s9a2_new_arity_mismatch_returns_e0050() {
         // Plan §4.3: NEW must match init's arity (including
         // self). 3-arg init expects 3 NEW args (cls + 2 user);
-        // calling NEW with 4 args raises E0051.
+        // calling NEW with 4 args raises E0050.
         let src = r#"
             LET(C, CLASS("C", NULL, [
                 ["init", FUN((self, x: INTEGER), NULL)]
@@ -27306,7 +27300,7 @@ entry = "main.wll"
     fn v09s9a2_new_too_few_args_returns_e0050() {
         // Mirror of the too-many-args case. The init expects 2
         // user args (cls + 2); NEW with only 1 user arg raises
-        // E0051 with a clear "expected N, got M" message.
+        // E0050 with a clear "expected N, got M" message.
         let src = r#"
             LET(C, CLASS("C", NULL, [
                 ["init", FUN((self, x: INTEGER, y: INTEGER), NULL)]
@@ -27541,7 +27535,8 @@ entry = "main.wll"
         // [v0.9 Step 9a-3 / plan §4.3] The first `THIS()` call
         // atomically flips `this_token.moved` to true; a
         // second call within the same method body observes the
-        // flag and raises E0095. We lock this here so future
+        // flag and raises E0032 (E0095 is reserved, never
+        // emitted). We lock this here so future
         // refactors that move the bool flip out of
         // `ThisToken::try_consume` (e.g. to a separate "consume
         // gate" struct) must update the test in lock-step.

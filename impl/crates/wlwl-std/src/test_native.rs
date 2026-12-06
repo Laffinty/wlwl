@@ -9,7 +9,9 @@
 //! 2. **计时与调用** —— `RUN_TESTS` 排空注册表、逐条计时、调用测试体、
 //!    组装结果字典。计时要 `Instant`,测试体调用要走宿主的 `call`(闭包
 //!    只能由求值器调用)。
-//! 3. **`EXPECT_ERR`** —— §8 要求「`x` 为 `ERR` → `OK(载荷)`」,而语言
+//! 3. **`EXPECT_ERR`** —— §8.3 要求「`x` 为 `ERR` → `OK(x)`」(`OK` 分支里装的
+//!    是**整个 `ERR` 值**、不是它的载荷;措辞订正见一致性册 **X-31** / 总纲
+//!    **D-25**),而语言
 //!    自身的 ERR 透明调用语义(§8.2)在**调用边界**就把 ERR 实参短路掉,
 //!    成员体根本不执行(实测:任何 `FUN` 收到 ERR 实参,调用结果都是那个
 //!    ERR,与函数体无关;变长形参也照样短路)。所以它不能写成带函数体的
@@ -96,9 +98,10 @@ pub fn kernel_test(host: &mut dyn StdHost, args: Vec<Value>) -> WlwlResult<Outco
     Ok(Outcome::normal(Value::Null))
 }
 
-/// `EXPECT_ERR(x)` —— `x` 为 `ERR` → `OK(载荷)`;否则 `ERR(E0049)`。
+/// `EXPECT_ERR(x)` —— `x` 为 `ERR` → `OK(x)`(`OK` 分支里装的是**整个 `ERR` 值**、
+/// **不是**它的载荷;X-31 / D-25);否则 `ERR(E0049)`。
 ///
-/// 见文件头:这一份**不能**被门面包一层 `FUN`,否则 §8 的「返回 `OK(载荷)`」
+/// 见文件头:这一份**不能**被门面包一层 `FUN`,否则 §8.3 的「返回 `OK(x)`」
 /// 会被语言的 ERR 透明调用语义吃掉。
 pub fn kernel_expect_err(host: &mut dyn StdHost, args: Vec<Value>) -> WlwlResult<Outcome> {
     if let Some(e) = short_circuit_err(&args) {

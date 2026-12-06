@@ -326,8 +326,9 @@ pub static LANG_SOURCES: &[StdSource] = &[
         source: include_str!("../wl/std/test.wll"),
         // 混合模块(规范 §8):断言载荷的构造在门面;注册表 / 计时 / 测试体
         // 调用在 R2。`EXPECT_ERR` **必须**在内核 —— 语言的 ERR 透明调用
-        // 语义会在调用边界短路掉 ERR 实参,包一层 FUN 就拿不到 §8 要求的
-        // `OK(载荷)`(见 wl/std/test.wll 文件头与 test_native.rs 文档)。
+        // 语义会在调用边界短路掉 ERR 实参,包一层 FUN 就拿不到 §8.3 要求的
+        // `OK(x)`(`OK` 分支里装的是**整个 `ERR` 值**;X-31 / D-25)
+        // (见 wl/std/test.wll 文件头与 test_native.rs 文档)。
         kernels: &[
             ("_KIND", kernels::kernel_kind as StdFn),
             ("_DIAG_E0022", kernels::kernel_diag_e0022 as StdFn),

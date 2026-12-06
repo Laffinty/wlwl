@@ -117,24 +117,26 @@ pub static SPEC: ModuleSpec = ModuleSpec {
         ("READ_BYTES", read_bytes as StdFn),
         ("WRITE_BYTES", write_bytes as StdFn),
         // ── [W-24 / v0.12.1] 词法归一 + 安全的路径包含判断 ────────────
-        // ⚠ **附录 A 抄件尚未同步** ⇒ `check-appendix-a` 与
-        // `stdlib_appendix_a_sync` 会红(表体多出这两行)—— 那是集成者
-        // 收口时要做的,不是本项的锅。
+        // ⚠ [SR-050 · 2026-12-06] 原注「附录 A 抄件尚未同步 ⇒ 守卫会红」**已过期**:
+        // 这两员随 v1.0.4 的 **D-21**(公共面扩充 58 员)落表,附录 A 抄件已同步,
+        // `check-appendix-a` / `stdlib_appendix_a_sync` 在 CI(spec checkout 步骤
+        // 提供规范仓检出)全绿;本机未检出规范仓时后者按设计 panic(**无回落**),
+        // 与本项无关 —— 别再照旧注去「修」已经绿的守卫。
         ("PATH_CANONICAL", path_canonical as StdFn),
         ("PATH_CONTAINS", path_contains as StdFn),
         // ── [W-27 / v0.12.1] 原子写 / 文件锁 / 目录元数据 ─────────────────
-        // ⚠ **附录 A 抄件尚未同步** ⇒ `check-appendix-a` 与
-        // `stdlib_appendix_a_sync` 会红(表体多出这五行)—— 那是集成者
-        // 收口时要做的,不是本项的锅。
+        // ⚠ [SR-050 · 2026-12-06] 原注「附录 A 抄件尚未同步 ⇒ 守卫会红」**已过期**:
+        // 这五员随 v1.0.4 的 **D-21** 落表,附录 A 抄件已同步,两道守卫在 CI 全绿
+        // (本机未检出规范仓时 `stdlib_appendix_a_sync` 按设计 panic,无回落)。
         ("WRITE_FILE_ATOMIC", write_file_atomic as StdFn),
         ("LOCK_FILE", lock_file as StdFn),
         ("UNLOCK_FILE", unlock_file as StdFn),
         ("FILE_MTIME", file_mtime as StdFn),
         ("DIR_ENTRIES", dir_entries as StdFn),
         // ── [W-19 / v0.12.1] 静态文件服务的元数据读数 ─────────────────────
-        // ⚠ **附录 A 抄件尚未同步** ⇒ `check-appendix-a` 与
-        // `stdlib_appendix_a_sync` 会红(表体多出这一行)—— 那是集成者
-        // 收口时要做的,不是本项的锅。
+        // ⚠ [SR-050 · 2026-12-06] 原注「附录 A 抄件尚未同步 ⇒ 守卫会红」**已过期**:
+        // 这一员随 v1.0.4 的 **D-21** 落表,附录 A 抄件已同步,两道守卫在 CI 全绿
+        // (本机未检出规范仓时 `stdlib_appendix_a_sync` 按设计 panic,无回落)。
         ("FILE_META", file_meta as StdFn),
     ],
 };
@@ -1151,8 +1153,9 @@ pub fn read_bytes(host: &mut dyn StdHost, args: Vec<Value>) -> Result<Outcome, W
 
 /// 实现体;`cap` 只为**可测**而参数化 —— 真实路径传 [`MAX_READ_BYTES`]。
 ///
-/// ⚠ **为什么要有这个参数化**:上限是 16 MiB ⇒ 物化那个数组要 ~896 MiB 的
-/// 语言值,测试机上不现实。⇒ **上限值本身**由
+/// ⚠ **为什么要有这个参数化**:上限是 **1 MiB** ⇒ 物化那个数组要 ~56 MiB 的
+/// 语言值(1 字节 = 1 个 `Value`,实测 56 B;实测峰值工作集 ~120 MiB),
+/// 测试机上仍偏重。⇒ **上限值本身**由
 /// `read_bytes_reads_up_to_the_cap_and_refuses_one_byte_more` 钉住,
 /// **判定逻辑**由那里用一个小 cap 覆盖 —— 与 `write_bytes_with_cap` 同一
 /// 套路,两者合起来覆盖全部路径,且**没有一条路径只在测试里存在**。
@@ -1210,13 +1213,13 @@ fn read_bytes_with_cap(
 /// ⚠ **不另立第三个数字** —— 照 `D13-021` 的做法(「口径直接复用,不另立数字」):
 /// 另立会让同一份输入在三个成员里得到**三种接受集**,而那种分叉没人说得清
 /// 是哪一处错了。
-/// ⚠ **为什么与 `READ_BYTES` 的 16 MiB 不同档**:那个是**读**的**策略**上限
+/// ⚠ **为什么与 `READ_BYTES` 的 1 MiB 不同档**:那个是**读**的**策略**上限
 /// (读进来要**物化成语言值数组**,1 字节 = 1 个 `Value`;实测 56 B/字节 ⇒
-/// 16 MiB 已是 ~896 MiB 的语言值);这个是**写**的**规模**上限
-/// —— 写出去的是字节流、**不物化** ⇒ 取与解压护栏同档。
+/// 1 MiB 已是 ~56 MiB 的语言值);这个是**写**的**规模**上限
+/// —— 写出去的是字节流、**不物化** ⇒ 取与解压护栏同档(64 MiB)。
 ///
-/// ⚠⚠ **写得出 ≠ 读得回**(仍然成立,但档位从 1 MiB 推到了 16 MiB):
-/// `READ_BYTES` 一次最多读 16 MiB,所以**大于 16 MiB 的文件
+/// ⚠⚠ **写得出 ≠ 读得回**(规范 §2.2 已把它记为**已知边界**,不作为待修缺陷):
+/// `READ_BYTES` 一次最多读 **1 MiB**,所以**大于 1 MiB 的文件
 /// 是 `WRITE_BYTES` 写得出来、`READ_BYTES` 读不回来的**。这不是缺陷,是两个成员的
 /// 档位不同;**真正的大载荷通路**是「让它待在文件里」+ 压缩 / 拷贝走字节流
 /// (`std.compress`),绕语言值搬一趟会重新踩上解释器侧数组构建的超线性证据。
