@@ -245,7 +245,9 @@ sync 握手形态在修复树上同样再停泊，不可用作判据）；单层
 
 **同族第二批（2026-12-06，零行为改动）**：上一批登记的同族残留已全部收口 —— SR-050 族 `wlwl-std/src/text.rs:72-75`（`NFKC` / `CASE_FOLD` / `STRIP_INVISIBLE`）· SR-038 族 **3 处**（`wlwl-types/src/diag.rs:30-32`、`wlwl-types/src/check.rs:17-18`、`wlwl-cli/src/lsp.rs:178-182`）· SR-046 族 `wlwl-value/src/lib.rs` 的 `ThisToken` 三处 `E0095` 措辞（`:1001` / `:1028` / `:1054` → `E0032`）。⚠ SR-038 族实测比初报**多一处**（`wlwl-types/src/check.rs`）。**门禁（第二批后复跑）**：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --workspace --all-targets -- -D warnings` **0 error**。
 
-**门禁（2026-12-06 实测）**：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --workspace --all-targets -- -D warnings` **0 error**。本批**不触碰任何可观察行为**（纯注释/文案），全量测试读数见本节末的补记。
+**门禁（2026-12-06 实测）**：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --workspace --all-targets -- -D warnings` **0 error**。本批**不触碰任何可观察行为**（纯注释/文案）。
+
+⚠ **全量测试本轮未跑完 —— 不记为通过**：本机两次全量 `cargo test --locked --all-targets --no-fail-fast` 分别在 **2400s** 与 **3600s** 上限被终止（第二次由业主中止）。**已跑过的 target 全部 `0 failed`**；读到的唯一失败是 `wlwl-error --lib` 的 **5 条环境性**失败（`spec_path()` 要求 `WLWL_SPEC_PATH` 或同级检出规范仓，无回落）—— `stdlib_appendix_a_sync` 的 4 条同因失败本轮**尚未跑到**，故未出现在读数里。⇒ **本机全量门禁当前不可靠**：第二次在某个 target 上停逾 10 分钟无输出（极慢或挂住），**与本批纯注释改动无关，待单独定位是哪个 target**。
 
 ## [v0.12.1] — 2026-11-01（**正式版** · 第三方独立审计落地批 · **五处行为破坏性变更**）
 
