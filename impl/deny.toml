@@ -102,9 +102,14 @@ ignore = [
   #   这里登记是**防御性**的(解析落到 <1.0.157 时仍不红)。⇒ 解析到 ≥1.0.157
   #   后本条即可删除。
   #
-  # ⇒ **serde_json 一发布修复版就删掉 0649**;0650 等上游修复后再删。
-  { id = "RUSTSEC-2026-0649", reason = "serde_json 的 RawValue 从 Map 反序列化跳过 JSON 校验;本仓零处使用 RawValue 且未启用 raw_value feature(实际启用 = default,std)⇒ 触发路径不存在;另 1.0.157 已修复。等上游。" },
-  { id = "RUSTSEC-2026-0650", reason = "serde_json 的 RawValue 魔法键绕过 128 层 JSON 深度上限;该处理在 serde_json 源码里被 #[cfg(feature = raw_value)] 整体门控,本仓未启用该 feature ⇒ 魔法键不生效、深度上限照常;无可升修复版。等上游。" },
+  # ⚠ **两条均已由 1.0.157 修复**(公告的 `[versions] patched = [">= 1.0.157"]`;
+  #   1.0.157 于 2026-12-07 03:08 UTC 发布)⇒ CI 的全新解析会取到它 ⇒ **这两条
+  #   根本不会触发**;这里登记是**防御性**的 —— 一旦解析落到 <1.0.157(镜像滞后、
+  #   约束收紧等),CI 就会红,而这两条在**本仓不可达**(见上)⇒ 登记为无害。
+  #
+  # ⇒ **解析到 ≥1.0.157 后这两条即可删除**(CI 已不再触发它们)。
+  { id = "RUSTSEC-2026-0649", reason = "serde_json 的 RawValue 从 Map 反序列化跳过 JSON 校验;1.0.157 已修复;本仓零处使用 RawValue 且未启用 raw_value feature(实际启用 = default,std)⇒ 触发路径不存在。等上游。" },
+  { id = "RUSTSEC-2026-0650", reason = "serde_json 的 RawValue 魔法键绕过 128 层 JSON 深度上限;1.0.157 已修复;该处理在 serde_json 源码里被 #[cfg(feature = raw_value)] 整体门控,本仓未启用该 feature ⇒ 魔法键不生效、深度上限照常。等上游。" },
 ]
 git-fetch-with-cli = true   # use external git so it respects cargo config (Tsinghua mirror) for advisory-db clone
 # yank / unmaintained: warn only 闂?yanks are upstream signals, not

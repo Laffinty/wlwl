@@ -469,10 +469,28 @@
 
 ① **fmt 红（#356–#358）= 我的责任**：加 SR-060 守卫后只复跑了测试、**漏跑 fmt 门禁** ⇒ `gen_appendix_g.rs:89` 那行超长未折行。已修（只对该文件跑 `rustfmt --edition 2021`，不跑 `cargo fmt -p` 以免动到并行 agent 的文件）⇒ **CI #359 的 fmt 步已通过**（实测：该 run 的失败步骤从 #9 变成了 #11）。
 ② **cargo doc 红（#355、#359）= 文档链接指向私有项**：`RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps` 在本机**复现**（exit 101），7 处 —— `wlwl-types/src/matchx.rs:64`（`LitKey::Num` / `NumKey`，SR-012 那批引入）、`wlwl-ast/src/stable.rs:60/65/71/76`（`strip_spans` / `canonical_text` / `hash_canon` / `build_node`，SR-024 那批引入）、`wlwl-std/src/sanitize.rs:123`（`json_key_text`，SR-019 那批引入）⇒ 全部改为**普通代码跨度**（去链接）⇒ 本机复跑 **exit 0**。
-③ **cargo-deny 红（#352–#354）= 依赖漂移 + 触发路径不可达**：`serde_json` 两条漏洞公告（`RUSTSEC-2026-0649` 「Deserializing RawValue from Map skips JSON validation」· `RUSTSEC-2026-0650` 「Parsing Value from untrusted input can overflow stack」）。根因之一 = **`impl/Cargo.lock` 不入库**（审计报告 §3 已登记的「主 workspace 依赖集未冻结」）⇒ 每次 CI 都**重新解析**依赖 ⇒ crates.io 一发新版就被吸进来。**但处置不是「等补丁」，而是「登记为不可达」** —— 逐条查证（不是推测）：① 全仓零处 `RawValue` / `raw_value`；② 依赖图里 serde_json 实际启用特性 = **`default,std`**（`cargo tree -f "{p} {f}" -i serde_json`）⇒ **`raw_value` feature 未开** ⇒ `serde_json::value::RawValue` 类型在本仓构建里**根本不存在**；③ 公告 0650 的触发机制（输入带 `$serde_json::private::RawValue` 魔法键 ⇒ 绕过 128 层深度上限）在 serde_json 源码 `src/de.rs` 里**整段被 `#[cfg(feature = "raw_value")]` 包住** ⇒ feature 未开时该魔法键只是普通字符串键、**深度上限照常生效** ⇒ 公告描述的「绕过深度限制」在本仓**不可能发生**。⇒ 已在 `impl/deny.toml` 的 `[advisories] ignore` 里**按仓里现成体例**（rustls 那四条）登记两条 + 事实理由 + 「上游修复后删除」的提醒。**本机复现**：登记前 `cargo deny check` **exit 1**（两条都报）→ 登记后 **exit 0**。⚠ 登记 ≠ 认定无害：只登记「本仓不可达」这一个事实；**一旦本仓开始用 `RawValue`，或上游把那段处理移出 feature 门控，这两条必须立刻重新评估**。
+③ **cargo-deny 红（#352–#354）= 依赖漂移 + 触发路径不可达**：`serde_json` 两条漏洞公告（`RUSTSEC-2026-0649` 「Deserializing RawValue from Map skips JSON validation」· `RUSTSEC-2026-0650` 「Parsing Value from untrusted input can overflow stack」）。根因之一 = **`impl/Cargo.lock` 不入库**（审计报告 §3 已登记的「主 workspace 依赖集未冻结」）⇒ 每次 CI 都**重新解析**依赖 ⇒ crates.io 一发新版就被吸进来。**处置不是「等补丁」，而是「登记为不可达 + 防御性」** —— 逐条查证（不是推测）：① 全仓零处 `RawValue` / `raw_value`；② 依赖图里 serde_json 实际启用特性 = **`default,std`**（`cargo tree -f "{p} {f}" -i serde_json`）⇒ **`raw_value` feature 未开** ⇒ `serde_json::value::RawValue` 类型在本仓构建里**根本不存在**；③ 公告 0650 的触发机制（输入带 `$serde_json::private::RawValue` 魔法键 ⇒ 绕过 128 层深度上限）在 serde_json 源码 `src/de.rs` 里**整段被 `#[cfg(feature = "raw_value")]` 包住** ⇒ feature 未开时该魔法键只是普通字符串键、**深度上限照常生效** ⇒ 公告描述的「绕过深度限制」在本仓**不可能发生**。⇒ 已在 `impl/deny.toml` 的 `[advisories] ignore` 里**按仓里现成体例**（rustls 那四条）登记两条 + 事实理由 + 「上游修复后删除」的提醒。**本机复现**：登记前 `cargo deny check` **exit 1**（两条都报）→ 登记后 **exit 0**。⚠ **两条其实都已被 1.0.157 修复**（公告的 `[versions] patched = [">= 1.0.157"]`；该版本 2026-12-07 03:08 UTC 发布）⇒ CI 的全新解析**根本不会触发**它们 ⇒ 登记是**防御性**的（解析落到 <1.0.157 时仍不红）。⚠ 登记 ≠ 认定无害：只登记「本仓不可达」这一个事实；**一旦本仓开始用 `RawValue`，或上游把那段处理移出 feature 门控，这两条必须立刻重新评估**。
 ④ **CI 已连续 8 次全红且推送一直绕过必需检查**（远端每次提示 `Bypassed rule violations … 4 of 4 required status checks are expected`）⇒ **分支保护形同虚设** ⇒ 这就是「红着也能一直推」的机制。是否收紧属仓库治理决策，**不在本轮授权内** ⇒ 登记待办。
 
 ⚠ **治理面的隐患（非缺陷，但该记）**：每次推送远端都提示 `Bypassed rule violations for refs/heads/main: 4 of 4 required status checks are expected` ⇒ **分支保护的必需检查被一直绕过** ⇒ 红门禁**不会拦住推送**。这解释了「连续 8 次全红却仍在推」这件事。是否收紧（禁止绕过 / 要求检查全绿才许推）属仓库治理决策，**不在本轮授权内** ⇒ 登记待办。
+
+#### 11.3.1 2026-12-07 当天的推进与**仍然卡住的一环**
+
+| run | 提交 | 逐步结论 | 说明 |
+|---|---|---|---|
+| #359 | `696e40c` fmt 修复 | fmt ✅ · clippy ✅ · doc ❌ | ⇒ **fmt 修复在 CI 上确认生效**（失败步从 #9 移到 #11） |
+| #360 | `9e7296e` doc 修复 | fmt ✅ · clippy ✅ · **doc ✅** · deny ❌ | ⇒ **doc 修复在 CI 上确认生效**；失败步推进到 #13 |
+| #361 | `81018f5` 台账入账 | 同上 | 同上 |
+| #362 | `4229b24` deny 登记 | 同上（deny ❌） | ⇒ **登记与这次红无关**（#356–#361 没登记也红） |
+
+**仍然卡住的一环 = `cargo-deny check`（第 13 步）**，已查到的硬事实：
+
+- ⚠ **它在 CI 上只跑 1 秒**（10:03:41→10:03:42）⇒ 失败发生在**公告分析之前**（真正的分析要先克隆 advisory-db，耗时几十秒）⇒ 是**配置 / 依赖解析层**的早退，不是「判定某条公告不通过」。
+- ⚠ **本机复现不出来**：按 CI 原序列复现（`cargo generate-lockfile` → `cargo metadata --all-features --locked` → `cargo deny --locked --all-features check`）**exit 0**；**镜像图**（serde_json 1.0.156）与 **crates.io 直连图**（1.0.157）**都是 exit 0** ⇒ 排除了「锁文件与 `--all-features` 冲突」「公告命中」「配置解析失败」三种可能。
+- ⚠ **两条 serde_json 公告其实都已被 1.0.157 修复**（公告 `[versions] patched = [">= 1.0.157"]`）⇒ CI 的全新解析**根本不会触发**它们 ⇒ `deny.toml` 里的登记是**防御性**的（解析落到 <1.0.157 时仍不红）。
+- ⇒ **缺的一环只有一样**：CI 那一步的**原文输出**。API 日志端点要鉴权、公开页面的按步日志端点对未登录返回 404 ⇒ **需要业主从 run 页面复制那几行**（或 `gh run view --log-failed`）。
+
+⚠ **还有一件更要紧的事**：deny 之后 **10 道门禁至今一次没跑过**（#14 conformance · #15 主测试 · #18 Python §5.4 · #19 状态列↔契约表 · #20 check-appendix-a · #21 real-ai check · #22 TLS extension · #23 cargo bench smoke）⇒ **即使 deny 立刻修好，「审计批第一次拿到完整 CI 读数」这件事也还没到**；本机全量又跑不完（§11.2）⇒ 完整验收**只能靠 CI**，这是接下来所有工作的前提。
 
 ⚠ **因此要更正一句此前的话**：本报告 §11.2 写的「push 后 CI 三平台是首个完整全量检查」在本轮**不成立** —— CI 从 #352 起就没绿过，**审计批（P0 3 条 + P1 18 条）从未拿到过一次 CI 全绿读数**。这是本轮最重要的治理发现。
 
