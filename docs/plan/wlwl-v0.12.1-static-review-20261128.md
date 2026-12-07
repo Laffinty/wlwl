@@ -281,7 +281,13 @@
 - **SR-057**｜LSP 在未 `shutdown` 时收到 `exit` 也返回成功退出码（LSP 规范要求非零）—— `cli/src/lsp.rs:127-134`、`:88-90`。
 - **SR-058**｜`PROCESS_RUN` 超时路径的 `taskkill` 经 PATH/CWD 解析 —— `process.rs:230-237`（机制本身是 §19.3 钦定，合规；仅解析面）。修：`%SystemRoot%\System32\taskkill.exe` 全限定。
 - **SR-059**｜扩展成员无载荷时的 `ERR` 载荷是字符串而非字典（std 全域 `{kind, op, reason}` 形状的孤例）—— `registry.rs:282-290`。修：统一为 `ERR([kind: "ExtensionError", …])`。
-  - ⛔ **未修（2026-12-06 判定）**：本条被 §11 批次一归入「纯注释/文案」，但它**不是注释项** —— `wlwl-ext/src/registry.rs:301-304` 返回的是 `Value::Err(String)`，改成字典会改**可观察的 `ERR` 载荷形状**（破坏性变更 ⇒ 须按一致性册 §3.2 申报 + 补契约）⇒ **不在「注释收口」授权内，待业主单独裁决**。
+  - ✅ **已修 2026-12-07（裁决为「修」；owner 授权代理裁决）**：宿主自造的扩展 `ERR` 载荷**从字符串变字典** —— `impl/crates/wlwl-ext/src/registry.rs:304-307`（无载荷分支）⇒ `ext_err(qualified, reason)`；`:339-342`（rc≠0 且无 `err` 载荷）**同形**；`:398` 改走 `Value::dict(...)`（ADR-0035 S2 的公共构造入口，与 std 各 `*_err` helper 逐字同款）。
+    - **形状照抄 std 全域**（`std.fs` 的 `fs_err` @ `fs.rs:270-279`、以及 `net.rs:271` / `log.rs:352` / `process.rs:316` / `compress.rs:108` / `kernels.rs:146`）：三个键 `kind` / `op` / `reason`，值**全是字符串**。**零新增 E/W 码**、**不留兼容开关**。
+    - ⚠ **两处口径（owner 授权代理裁决，2026-12-07 拍板）**：① `kind` 由 snake_case 的 `"extension_error"` 统一为 **`"ExtensionError"`**（std 全域**无一处** snake_case，且与扩展自己的 `TlsError`/`CryptoError` 同族同款）；② `op` 取**限定名** `"<ns>:<member>"`（std 因命名空间固定可用裸名；扩展命名空间是**运行期**加载、不进公共面 ⇒ 裸成员名不唯一，限定名正是 ABI 规定的**运行期派发键**）。**字段名与形状**与 std 逐字一致，**`op` 的取值**按扩展域实际情况取限定名。
+    - **覆盖面核实**：`registry.rs` 里返回 `ERR` 的分支共 **3 处** —— ① `:304` 无载荷（宿主自造）✅ ② `:339` rc≠0 无 `err`（宿主自造）✅ ③ `:330` 扩展自带 `{"err": {...}}` ⇒ **原样透传**（`kind` 是扩展自己的家族名，宿主不改写）—— 契约用例 `t3` 反向钉住这条。
+    - **契约**：`impl/crates/wlwl-ext/tests/sr059_extension_err_payload_contract.rs`（**4 例**；做法：测试运行时用 `rustc --crate-type cdylib` 编一份最小扩展并**真的加载**它 —— 载荷形状只在动态库边界上才观察得到）。**负向验证（两段独立回退）**：① 回退载荷形状（改回 `Value::String`）⇒ **2 红 / 2 绿**；② 回退 `kind` 值 ⇒ **1 红 / 3 绿**；两次均已复原（复原后文件哈希与修复版逐字相同）。
+    - **门禁**：`cargo test --locked -p wlwl-ext` **5 单测 + 4 契约 / 0 failed**；受影响面既有消费者 `cargo test -p wlwl-eval --test ext_loader_contract` **22 passed / 0 failed**；clippy `-D warnings` exit 0；我**独立复跑**契约 **4 passed / 0 failed**。
+    - ⚠ **跨仓/邻仓遗留（不在本轮授权内，未动）**：`impl/ext/wlwl-tls-ext/tests/common/mod.rs:222` 有一份**镜像宿主旧行为**的 fixture（`"kind": "extension_error"`）—— 该 crate 是**独立 workspace**、且它是扩展**自带**载荷的测试替身、不经宿主 `interpret` ⇒ **不受本次改动影响、不会变红**，但它与宿主口径已分叉，需另行同步；规范仓 `wlwl-spec-v1` 若已明文扩展 `ERR` 载荷形状，亦需同步订正。
 
 - **SR-060**｜【**2026-12-07 新发现**】附录 G 生成器的默认输出路径**依赖 CWD** ⇒ 在别的目录运行会**静默写出散落副本**、而仓根那份**不刷新** —— `wlwl-eval/src/bin/gen_appendix_g.rs:21-22`（默认 `PathBuf::from("../docs/appendix_G.md")`，注释写「假设从 `impl/` 运行」）。**实测证据**：本机直接跑该二进制（工作目录 = 包根 `impl/crates/wlwl-eval`）⇒ 写出 `impl/crates/docs/appendix_G.md`，与仓根 `docs/appendix_G.md` **逐字节相同**（SHA256 一致）⇒ 说明「改注册表 → 重跑生成器 → 跑 lock test」这条流程**只要换个目录运行，就一直在对着过期副本工作**，而 lock test 比的是仓根那份 ⇒ **静默失效**。（注：`cargo test --all-targets` **不会**执行 bin 的 `main` ⇒ 门禁本身不污染工作树；本条的触发面是「手工运行生成器时的工作目录」。）修：默认路径改用 `CARGO_MANIFEST_DIR` 推导的**仓根绝对路径**（或强制显式传参并拒绝相对路径）。
   - ✅ **已修 2026-12-07**：`default_target()` 改由 `CARGO_MANIFEST_DIR` 上溯三级到仓根（绝对路径）；新增 bin 内守卫 `default_target_is_the_repo_root_appendix_g`（断言**绝对路径** + 文件名 + 父目录名 + **不在 `impl/` 内部**）。负向验证：改回相对路径 ⇒ 该守卫必红。
@@ -363,7 +369,7 @@
 | 批次一 | P0 × 3（SR-001 / SR-002 / SR-003） | ✅ **全清**（2026-11-29 / 11-30） |
 | 批次一 | P1 行为项 × 12（SR-004 / 005 / 007 / 008 / 009 / 010 / 011 / 012 / 017 / 019 / 020 / 021） | ✅ **全清**（2026-11-30） |
 | 批次一 | 注释/文案 × 5（SR-036 / 038 / 046 / 049 / 050） | ✅ **全清**（2026-12-06，零行为改动） |
-| 批次一 | SR-059 | 🔄 **实施中**（2026-12-07 裁决为「修」—— 改 `ERR` 载荷形状，agent 在跑） |
+| 批次一 | SR-059 | ✅ **已修**（2026-12-07：扩展 `ERR` 载荷统一为 `{kind, op, reason}` 字典） |
 | 批次二 | SR-017 | ✅ 已修（2026-11-30，**直接修**而非登记） |
 | 批次二 | SR-013 | ❌ 核实**不属实**（2026-11-30，实现不改） |
 | 批次二 | SR-025 + SR-026 | ✅ **已修**（2026-12-07：尾逗号收紧报既有 `E0012` / 字节串可作模式） |

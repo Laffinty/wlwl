@@ -352,6 +352,21 @@ sync 握手形态在修复树上同样再停泊，不可用作判据）；单层
 
 **⚠ 两条边界（有意保留，不在裁决内）**：① `MATCH` 子句的**体**不是列表 ⇒ `[1, "a",]` 里那个逗号仍报 `E0011`；② 圆括号族（`F(1,)`）仍报 `E0010`。**⚠ 既存偏窄（记为待办）**：字典模式**键位**只收字面量类形态（附录 A.2 说键是 `Expression`）⇒ `["a"+"b": v]` 仍被拒 —— 本轮只在该槽位**加**了字节串一种形态，未顺手放宽。
 
+### 十五、裁决「修」的第二批落地：SR-059 扩展 `ERR` 载荷统一为字典
+
+> 输入 = §13 裁决台账里判为「**修**」的 SR-059。**版本口径**：属**破坏性**载荷形状变更 ⇒ 与 §十四 同批落 **0.13.0 口径**；本轮**不发版、不打 tag**，`impl/Cargo.toml` **不动**。
+
+| 项 | 内容 |
+|---|---|
+| **变更** | ① 扩展成员**未交载荷**（返回码任意，含 0）时，宿主返回的 `ERR` 载荷**从字符串变字典**：`ERR("extension member 'X' returned no payload (code N)")` ⇒ `ERR(["kind": "ExtensionError", "op": "X", "reason": "extension member returned no payload (code N)"])`。② 扩展**返回码非零且未交 `err` 载荷**时，载荷的 `kind` 由 `"extension_error"` 变为 **`"ExtensionError"`**（`op`/`reason` 不变）。③ 扩展**自带** `{"err": {...}}` 的载荷**不变**（原样透传，`kind` 是扩展自己的家族名）。 |
+| **受影响条款** | 扩展 ABI 边界（`wlwl-ext/src/registry.rs` 的 `interpret` / `err_payload`）；一致性册 §5.5 扩展登记台账 |
+| **为什么成立** | 一致性册 §3.4 **例外 2（规范缺陷修复）** —— 宿主自造 `ERR` 的载荷形状在 std 全域是 `{kind, op, reason}` 字典（`FsError` / `HttpError` / `LogError` / …，13 处 helper 一致），唯扩展边界一处是字符串 ⇒ 同一族内**两套载荷形状**；修复方向是**消除两套语义**（取唯一能交付的那一种），**不引入新的自由度**（字段集与字段名照抄 std，不新增键、不新增诊断码）。**零新增 E/W 诊断码**；**不留兼容开关**。 |
+| **两处口径**（owner 授权代理裁决） | ① `kind` 统一为 **`"ExtensionError"`**（std 全域无一处 snake_case，且与扩展自己的 `TlsError`/`CryptoError` 同族同款）；② `op` 取**限定名** `"<ns>:<member>"` —— std 因命名空间固定可用裸名，而扩展命名空间是**运行期**加载、不进公共面 ⇒ 裸成员名不唯一，限定名正是 ABI 规定的**运行期派发键**。**字段名与形状**与 std 逐字一致，仅 `op` 的**取值**按扩展域取限定名。 |
+| **迁移写法** | 只判「是不是失败」的程序**无需改动**（`IS_ERR` / `ERR_PAYLOAD` / `TAKE_ERR` / `TRY` 只取载荷值，不看其类型）。**把载荷当字符串用**的程序要改：旧 `IF(p == "extension member 'tls:CONNECT' returned no payload (code 3)", ...)` 的**字符串比较一律失效** ⇒ 改为按字段读：`IF(AT_K(p, "kind", "") == "ExtensionError", PRINT(AT_K(p, "reason", "?")))`；判「是哪个成员」读 `op`（值为限定名）；依赖 `kind == "extension_error"` 的分支改成 `"ExtensionError"`。 |
+| **实现状态** | 已实现（`impl/crates/wlwl-ext/src/registry.rs`；契约 `sr059_extension_err_payload_contract.rs` **4 例**绿 —— 测试运行时用 `rustc --crate-type cdylib` 编一份最小扩展并**真的加载**它，载荷形状只在动态库边界上才观察得到；**负向验证**：回退载荷形状 ⇒ **2 红**，回退 `kind` 值 ⇒ **1 红**，两次均已复原）。`cargo test -p wlwl-ext` **5 单测 + 4 契约 / 0 failed**；`cargo test -p wlwl-eval --test ext_loader_contract` **22 passed / 0 failed**；我独立复跑契约 **4 passed / 0 failed**。 |
+
+⚠ **跨仓/邻仓遗留（不在本轮授权内，未动）**：`impl/ext/wlwl-tls-ext/tests/common/mod.rs:222` 有一份**镜像宿主旧行为**的 fixture（`"kind": "extension_error"`）—— 该 crate 是**独立 workspace**、且它是扩展**自带**载荷的测试替身、不经宿主 `interpret` ⇒ **不受本次改动影响、不会变红**，但口径已分叉，需另行同步；规范仓 `wlwl-spec-v1` 若已明文扩展 `ERR` 载荷形状，亦需同步订正。
+
 ## [v0.12.1] — 2026-11-01（**正式版** · 第三方独立审计落地批 · **五处行为破坏性变更**）
 
 > ⚠ **本段是 `v0.12.1` 的正式版发布说明**（先前四个 `v0.12.1_rc*` 是同一版本线的
