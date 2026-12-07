@@ -39,7 +39,8 @@ pub mod ty;
 
 pub use check::{
     check_concurrency_contract, check_program, check_program_detailed, check_program_with_builtins,
-    check_program_with_options, CheckOptions, CheckOutput, ConcurrencyFindings, DeclaredBinding,
+    check_program_with_options, concurrency_work_counters, reset_concurrency_work_counters,
+    CheckOptions, CheckOutput, ConcurrencyFindings, ConcurrencyWorkCounters, DeclaredBinding,
     StaticNotice, HOST_SUSPEND_MEMBERS, SHARED_MUTABLE_BINDING,
 };
 pub use diag::{ArmSite, ContractCarrier, Subsystem, TypeDiag, TypeDiagKind};
