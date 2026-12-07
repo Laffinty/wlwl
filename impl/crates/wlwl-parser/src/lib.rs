@@ -596,6 +596,50 @@ impl Parser {
         d.into()
     }
 
+    /// [SR-025] 报告一个**尾逗号**(元素表以 `,` 结尾)。
+    ///
+    /// 依据:附录 A.2 的六个列表产生式一律把元素表写成
+    /// `X { "," X }` —— 逗号是**分隔符**,它**终结不了**列表:
+    ///
+    /// ```text
+    /// ArrayLit    = "[" [ Expression { "," Expression } ] "]" .
+    /// DictLit     = "[" Key ":" Expression { "," Key ":" Expression } ]" .
+    /// ClauseArray = "[" [ Clause { "," Clause } ] "]" .
+    /// name_array  = "[" [ NameItem { "," NameItem } ] "]" .
+    /// ArrayPattern= "[" [ Pattern { "," Pattern } [ "," "*" identifier ] ] "]" .
+    /// DictPattern = "[" Expression ":" Pattern { "," Expression ":" Pattern } ]" .
+    /// ```
+    ///
+    /// ⇒ 尾逗号**没有产生式** ⇒ 收紧接受面(这是**破坏性**变更,迁移写法见
+    /// 一致性册 §3.2 申报)。
+    ///
+    /// **零新增诊断码**:报既有的 `E0012` —— 本 crate 里 `E0012` 是「分隔符
+    /// 槽位上的 token 不对」这一族(缺 `,` / 缺 `:` 都用它)。⚠ `E0012` 的
+    /// 静态提示语是「missing `,` between arguments」,对尾逗号**不适用**
+    /// ⇒ 这里**不**走 `err_at` 的静态提示表,换成一条贴题的提示。
+    fn err_trailing_comma(&self, what: &str, span: (u32, u32, u32, u32)) -> WlwlError {
+        let loc = Location {
+            file: self.file.clone(),
+            line: span.0,
+            col: span.1,
+            line_end: span.2,
+            col_end: span.3,
+        };
+        let mut d =
+            WlwlDiagnostic::new(EC::E0012, format!("unexpected trailing ',' in {what}"), loc);
+        if let Some(s) = extract_line(&self.source, span.0) {
+            d = d.with_source_line(s);
+        }
+        d.with_suggestion(Suggestion::Note {
+            description: concat!(
+                "remove the trailing ',' -- the comma separates two elements, ",
+                "it never terminates the list (appendix A.2)"
+            )
+            .into(),
+        })
+        .into()
+    }
+
     fn expect(&mut self, kind: TokenKind) -> WlwlResult<Token> {
         if std::mem::discriminant(self.peek()) == std::mem::discriminant(&kind) {
             Ok(self.advance())
@@ -1141,6 +1185,23 @@ impl Parser {
             let tok = self.advance();
             return Ok(Pattern::Literal(lit, self.span_tuple_to_span(tok.span)));
         }
+        // [SR-026] 字节串字面量作模式。
+        //
+        // 依据:附录 A.2 的 `Literal = int_lit | hex_lit | float_lit | string_lit
+        // | bytes_lit | "TRUE" | "FALSE" | "NULL"`,而 `Pattern = identifier |
+        // "_" | Literal | ArrayPattern | DictPattern | …` ⇒ **`bytes_lit` 是合法
+        // 的模式** ⇒ 修之前实现比附录**窄**(报 `E0010 expected pattern`),
+        // 本条把它**补齐**(不是放宽)。
+        //
+        // 脱糖形状:§1.8 明写「字节串字面量在语法分析阶段脱糖成
+        // `ARRAY[INTEGER]`(元素为各字节的整数值)」⇒ 模式位用**同形**的脱糖:
+        // 元素是各字节整数的**字面量模式**的数组模式 ⇒ 匹配按 §7.2 的结构
+        // 匹配 + §2.4 的数组深度相等(数字跨类型)走 ⇒ **逐字节**比,不另造口径。
+        if let TokenKind::BytesLit(bytes) = self.peek().clone() {
+            let tok = self.advance();
+            let span = self.span_tuple_to_span(tok.span);
+            return Ok(Self::bytes_pattern(&bytes, &span));
+        }
         let tok = self.advance();
         Err(self.err_at(
             EC::E0010,
@@ -1149,10 +1210,39 @@ impl Parser {
         ))
     }
 
+    /// [SR-026] 字节串字面量 ⇒ **模式**读法(§1.8 的 `ARRAY[INTEGER]` 脱糖)。
+    ///
+    /// 见 `parse_pattern` 里那条依据:模式位用同形脱糖,元素是各字节整数的
+    /// 字面量模式。
+    fn bytes_pattern(bytes: &[u8], span: &Span) -> Pattern {
+        Pattern::Array(
+            bytes
+                .iter()
+                .map(|b| Pattern::Literal(Literal::Integer(i64::from(*b)), span.clone()))
+                .collect(),
+            None,
+            span.clone(),
+        )
+    }
+
+    /// [SR-026] 字节串字面量 ⇒ **表达式**读法(§1.8 的 `ARRAY[INTEGER]` 脱糖)。
+    ///
+    /// 与 `bytes_pattern` 是同一个脱糖的两种读法:附录 A.2 的 `DictPattern`
+    /// 键是 `Expression`(不是模式)⇒ 键位要拿到的是**表达式**。
+    fn bytes_expr(bytes: &[u8], span: &Span) -> Expr {
+        Expr::Array {
+            items: bytes
+                .iter()
+                .map(|b| Expr::Literal(Literal::Integer(i64::from(*b)), span.clone()))
+                .collect(),
+            span: span.clone(),
+        }
+    }
+
     /// Parse a `[ ... ]` pattern list. Disambiguates array vs dict by
     /// peeking for `:` after the first sub-pattern (a 1-token look-ahead
-    /// is enough because we re-parse the first sub-pattern in the dict
-    /// branch).
+    /// is enough because the first sub-pattern is kept, not re-parsed, and
+    /// converted to a key expression in the dict branch).
     fn parse_pattern_array_or_dict(&mut self, line: u32, col: u32) -> WlwlResult<Pattern> {
         self.expect_specific(EC::E0011, "'['")?;
         // Empty `[]` -- matches empty ARRAY.
@@ -1164,25 +1254,41 @@ impl Parser {
                 self.pattern_span(line, col),
             ));
         }
-        // Parse the first sub-pattern, then peek for `:`.
-        let first_pat = self.parse_pattern()?;
+        // [SR-026] 首个槽位可能是字节串字面量:附录 A.2 的 `DictPattern` 键
+        // 是 **表达式**(不是模式)⇒ 字节串在**键位**要拿到表达式读法,在
+        // **元素位**要拿到模式读法 ⇒ 两种读法都先备好,见到 `:` 再定用哪个。
+        let (first_pat, first_key_expr) = match self.peek().clone() {
+            TokenKind::BytesLit(bytes) => {
+                let tok = self.advance();
+                let span = self.span_tuple_to_span(tok.span);
+                (
+                    Self::bytes_pattern(&bytes, &span),
+                    Some(Self::bytes_expr(&bytes, &span)),
+                )
+            }
+            _ => (self.parse_pattern()?, None),
+        };
         if matches!(self.peek(), TokenKind::Colon) {
-            // Dict pattern: first_pat is the key (must be a literal-like
-            // pattern), then `:` then sub-pattern.
+            // Dict pattern: the first slot is the key (a literal-like
+            // pattern, or the expression reading of a bytes literal),
+            // then `:` then sub-pattern.
             self.advance(); // ':'
             let first_sub = self.parse_pattern()?;
             let mut entries: Vec<(Expr, Pattern)> = Vec::new();
-            let first_key = self.pattern_to_key_expr(&first_pat)?;
+            let first_key = match first_key_expr {
+                Some(e) => e,
+                None => self.pattern_to_key_expr(&first_pat)?,
+            };
             entries.push((first_key, first_sub));
             while matches!(self.peek(), TokenKind::Comma) {
-                self.advance();
+                let comma = self.advance();
+                // [SR-025] 附录 A.2 的 `DictPattern` 不接受尾逗号。
                 if matches!(self.peek(), TokenKind::RBracket) {
-                    break;
+                    return Err(self.err_trailing_comma("dictionary pattern", comma.span));
                 }
-                let kp = self.parse_pattern()?;
+                let k = self.parse_dict_key()?;
                 self.expect_specific(EC::E0012, "':'")?;
                 let vp = self.parse_pattern()?;
-                let k = self.pattern_to_key_expr(&kp)?;
                 entries.push((k, vp));
             }
             self.expect_specific(EC::E0011, "']'")?;
@@ -1193,9 +1299,10 @@ impl Parser {
         items.push(first_pat);
         let mut rest: Option<Box<Pattern>> = None;
         while matches!(self.peek(), TokenKind::Comma) {
-            self.advance();
+            let comma = self.advance();
+            // [SR-025] 附录 A.2 的 `ArrayPattern` 不接受尾逗号。
             if matches!(self.peek(), TokenKind::RBracket) {
-                break;
+                return Err(self.err_trailing_comma("array pattern", comma.span));
             }
             // `*rest` only allowed at the last position.
             if matches!(self.peek(), TokenKind::Star) {
@@ -1234,6 +1341,25 @@ impl Parser {
             line_end,
             col_end,
         }
+    }
+
+    /// 字典模式的**键**槽位。
+    ///
+    /// 附录 A.2 的 `DictPattern = "[" Expression ":" Pattern { "," Expression
+    /// ":" Pattern } ]"` ⇒ 键是**表达式**;实现历来把它当「模式」解析再换回
+    /// 表达式(`pattern_to_key_expr`),键因此只接受字面量类形态(§7.5)。
+    ///
+    /// [SR-026] 字节串字面量在键位要拿到**表达式**读法(§1.8 的
+    /// `ARRAY[INTEGER]` 脱糖)⇒ 这里单独认它;其余键仍走
+    /// `pattern_to_key_expr` ⇒ **不扩大**键位的接受面(除字节串外)。
+    fn parse_dict_key(&mut self) -> WlwlResult<Expr> {
+        if let TokenKind::BytesLit(bytes) = self.peek().clone() {
+            let tok = self.advance();
+            let span = self.span_tuple_to_span(tok.span);
+            return Ok(Self::bytes_expr(&bytes, &span));
+        }
+        let p = self.parse_pattern()?;
+        self.pattern_to_key_expr(&p)
     }
 
     /// Convert a pattern used as a dict-pattern key into the
@@ -1801,9 +1927,11 @@ impl Parser {
             loop {
                 clauses.push(self.parse_match_clause()?);
                 if matches!(self.peek(), TokenKind::Comma) {
-                    self.advance();
+                    let comma = self.advance();
+                    // [SR-025] 附录 A.2 的 `ClauseArray = "[" [ Clause { ","
+                    // Clause } ] "]"` 不接受尾逗号。
                     if matches!(self.peek(), TokenKind::RBracket) {
-                        break;
+                        return Err(self.err_trailing_comma("MATCH clause list", comma.span));
                     }
                 } else {
                     break;
@@ -2022,7 +2150,7 @@ impl Parser {
 
     /// Parse a list of `name` or `"name": "alias"` entries inside `[...]`.
     /// Used by `IMPORT`, `EXPORT` and `SEALED`.
-    fn parse_import_name_list(&mut self, _ctx: &str) -> WlwlResult<Vec<ImportName>> {
+    fn parse_import_name_list(&mut self, ctx: &str) -> WlwlResult<Vec<ImportName>> {
         self.expect_specific(EC::E0011, "'['")?;
         let mut names = Vec::new();
         if !matches!(self.peek(), TokenKind::RBracket) {
@@ -2083,7 +2211,18 @@ impl Parser {
                     },
                 });
                 if matches!(self.peek(), TokenKind::Comma) {
-                    self.advance();
+                    let comma = self.advance();
+                    // [SR-025] 附录 A.2 的 `name_array = "[" [ NameItem { ","
+                    // NameItem } ] "]"` 不接受尾逗号。
+                    //
+                    // ⚠ 修之前这里**已经**拒(报 `E0010 expected identifier or
+                    // string in name list`)⇒ 本条把**诊断码**对齐到族内其它
+                    // 四处的 `E0012`(接受面不变,码变)。
+                    if matches!(self.peek(), TokenKind::RBracket) {
+                        return Err(
+                            self.err_trailing_comma(&format!("{ctx} name list"), comma.span)
+                        );
+                    }
                 } else {
                     break;
                 }
@@ -2578,9 +2717,15 @@ impl Parser {
         let mut emitted_w0020 = false;
 
         while matches!(self.peek(), TokenKind::Comma) {
-            self.advance();
+            let comma = self.advance();
+            // [SR-025] 附录 A.2 的 `ArrayLit` / `DictLit` 不接受尾逗号。
             if matches!(self.peek(), TokenKind::RBracket) {
-                break;
+                let what = if is_dict {
+                    "dictionary literal"
+                } else {
+                    "array literal"
+                };
+                return Err(self.err_trailing_comma(what, comma.span));
             }
             let e = self.parse_expr()?;
             // The current span after the most-recent parse_expr is
