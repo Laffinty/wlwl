@@ -89,7 +89,11 @@ mod tests {
             .join("..")
             .canonicalize()
             .expect("impl dir must exist");
-        let docs_dir = t.parent().expect("has parent").canonicalize().expect("docs dir exists");
+        let docs_dir = t
+            .parent()
+            .expect("has parent")
+            .canonicalize()
+            .expect("docs dir exists");
         assert_ne!(
             docs_dir, impl_dir,
             "the default docs dir must be the repo root's docs/, not impl/'s (SR-060)"
