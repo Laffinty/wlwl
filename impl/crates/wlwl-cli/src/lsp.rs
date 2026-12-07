@@ -78,18 +78,39 @@ impl Server {
         let stdout = std::io::stdout();
         let mut writer = stdout.lock();
         let mut server = Server::new();
-        while let Some(payload) = read_frame(&mut reader) {
-            for out in server.handle(&payload) {
-                if write_frame(&mut writer, &out).is_err() {
-                    // 管道断了(客户端退出)—— 不是错误,静默收工。
-                    return ExitCode::SUCCESS;
+        loop {
+            match read_frame(&mut reader) {
+                FrameRead::Frame(payload) => {
+                    for out in server.handle(&payload) {
+                        if write_frame(&mut writer, &out).is_err() {
+                            // 管道断了(客户端退出)—— 不是错误,静默收工。
+                            return ExitCode::SUCCESS;
+                        }
+                    }
+                    if server.shutdown_requested {
+                        return ExitCode::SUCCESS;
+                    }
+                }
+                FrameRead::Eof => return ExitCode::SUCCESS,
+                FrameRead::Violation(reason) => {
+                    // ⚠ [SR-056 · 2026-12-07] **畸形帧不得把进程 abort 掉**
+                    //   (语言核心册 §11「失败可见」:进程死 = 诊断随之丢失)。
+                    //   ⇒ 走 LSP 既有的 `window/logMessage` 通道把原因报出去,
+                    //   然后**终止这条连接**;退出码 = 3(§11.4「读不出来的文本」)。
+                    //   ⚠ **不新增 E/W 诊断码**:`window/logMessage` 是 LSP 的
+                    //   **传输层**通道,不是语言诊断 ⇒ 不进码表。
+                    let out = notification(
+                        "window/logMessage",
+                        json!({ "type": 1, "message": format!("wlwl lsp: {reason}") }),
+                    );
+                    for line in out {
+                        // 客户端可能已经走了 —— 写不出去也不能 panic。
+                        let _ = write_frame(&mut writer, &line);
+                    }
+                    return ExitCode::from(3);
                 }
             }
-            if server.shutdown_requested {
-                return ExitCode::SUCCESS;
-            }
         }
-        ExitCode::SUCCESS
     }
 
     /// 处理一条 JSON-RPC 消息,返回**要发出的**帧(响应 + 通知)。
@@ -792,28 +813,112 @@ pub fn path_to_uri(path: &Path) -> String {
 
 // ── 线协议收发 ────────────────────────────────────────────────
 
+/// **帧载荷上限**(字节)。
+///
+/// ⚠ [SR-056 · 2026-12-07] 此前 `read_frame` 按 `Content-Length` **无上限**分配
+///   (`vec![0u8; len]`)⇒ 畸形头声明一个巨量长度就能把进程**直接 abort**
+///   (allocator abort,不是 panic)⇒ §11「失败可见」被破坏(诊断随进程一起没了)。
+///   ⇒ 帧上限取 **16 MiB**(与 `std.fs` 侧 `READ_BYTES` 的量级体例一致)。
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// **头部行上限**(字节)。
+///
+/// LSP 的头是 ASCII 的 `Key: Value`(`Content-Length` / `Content-Type`)⇒ 8 KiB
+/// 绰绰有余;超长 ⇒ 畸形客户端 ⇒ 记诊断 + 终止连接(不再无上限地读一行)。
+pub const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+
+/// `read_frame` 的三种结局。
+#[derive(Debug)]
+enum FrameRead {
+    /// 正常读到一帧载荷。
+    Frame(String),
+    /// 对端正常关闭(EOF)。
+    Eof,
+    /// **协议违例**(超限 / 头非法 / 载荷不是 UTF-8)⇒ 记诊断 + 终止连接。
+    Violation(String),
+}
+
 /// 读一帧:`Content-Length` 头 + 空行 + 载荷。头的大小写不敏感。
-fn read_frame(reader: &mut impl BufRead) -> Option<String> {
+///
+/// ⚠ [SR-056 · 2026-12-07] 三处**无上限**读取已收口:
+///   ① 头行 —— `read_line` 对行长**无上限** ⇒ 改用 [`read_line_bounded`];
+///   ② 载荷长度 —— `Content-Length` **先**与 [`MAX_FRAME_BYTES`] 比,超限**在分配
+///      之前**就返回违例(分配完再报错,那正是 abort 的成因);
+///   ③ 载荷不是合法 UTF-8 ⇒ 同样按违例处理(此前是**静默**当作 EOF 收工,
+///      等于「畸形输入 = 静默成功」)。
+fn read_frame(reader: &mut impl BufRead) -> FrameRead {
     let mut len: Option<usize> = None;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).ok()? == 0 {
-            return None;
-        }
+        let line = match read_line_bounded(reader, MAX_HEADER_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            // EOF:对端关了(连半行都没有)。
+            Ok(None) => return FrameRead::Eof,
+            Err(reason) => return FrameRead::Violation(reason),
+        };
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break; // 空行 = 头结束
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
-                len = v.trim().parse().ok();
+                match v.trim().parse::<usize>() {
+                    Ok(n) => len = Some(n),
+                    Err(_) => {
+                        return FrameRead::Violation(format!(
+                            "Content-Length 不是整数: {:?}",
+                            v.trim()
+                        ));
+                    }
+                }
             }
         }
     }
-    let len = len?;
+    let Some(len) = len else {
+        return FrameRead::Violation("帧头里没有 Content-Length".into());
+    };
+    // ⚠ **先判上限,再分配** —— 这一行的位置就是「不 abort」的全部。
+    if len > MAX_FRAME_BYTES {
+        return FrameRead::Violation(format!(
+            "Content-Length {len} 超过帧上限 {MAX_FRAME_BYTES} 字节"
+        ));
+    }
     let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).ok()?;
-    String::from_utf8(buf).ok()
+    if reader.read_exact(&mut buf).is_err() {
+        return FrameRead::Violation(format!("载荷不足 {len} 字节(对端提前关闭)"));
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => FrameRead::Frame(s),
+        Err(_) => FrameRead::Violation("载荷不是合法 UTF-8".into()),
+    }
+}
+
+/// 读**一行**,长度上限 `limit` 字节。
+///
+/// ⚠ 不能用 `BufRead::read_line`:它对行长**无上限** ⇒ 一个不发换行的客户端
+///   能把内存吃光。⇒ 逐字节读,超限即报错(交由调用方记诊断 + 终止连接)。
+fn read_line_bounded(reader: &mut impl BufRead, limit: usize) -> Result<Option<String>, String> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let n = reader
+            .read(&mut byte)
+            .map_err(|e| format!("读帧头失败: {e}"))?;
+        if n == 0 {
+            // EOF:没有换行结尾的残余也算一行(客户端可能只发了半行)。
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        buf.push(byte[0]);
+        if byte[0] == b'\n' {
+            break;
+        }
+        if buf.len() > limit {
+            return Err(format!("帧头行超过 {limit} 字节上限"));
+        }
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
 fn write_frame(writer: &mut impl Write, payload: &str) -> std::io::Result<()> {
@@ -1145,7 +1250,58 @@ mod tests {
         assert!(text.starts_with("Content-Length: 7\r\n\r\n"));
         // 读回来:BufReader 需要一个 `Read`,`&[u8]` 自己就是 `Read`。
         let mut cursor = std::io::BufReader::new(text.as_bytes());
-        assert_eq!(read_frame(&mut cursor).as_deref(), Some(r#"{"a":1}"#));
-        assert!(read_frame(&mut cursor).is_none(), "EOF must end the loop");
+        match read_frame(&mut cursor) {
+            FrameRead::Frame(s) => assert_eq!(s, r#"{"a":1}"#),
+            other => panic!("expected a frame, got {other:?}"),
+        }
+        match read_frame(&mut cursor) {
+            FrameRead::Eof => {}
+            other => panic!("EOF must end the loop, got {other:?}"),
+        }
+    }
+
+    // ── [SR-056 · 2026-12-07] 帧上限与畸形输入的**可见**失败 ──────────────
+
+    /// 超大的 `Content-Length` ⇒ **违例**(在分配之前就被挡住)。
+    #[test]
+    fn an_oversized_content_length_is_a_violation_not_an_allocation() {
+        let head = format!("Content-Length: {}\r\n\r\n", MAX_FRAME_BYTES + 1);
+        let mut cursor = std::io::BufReader::new(head.as_bytes());
+        match read_frame(&mut cursor) {
+            FrameRead::Violation(reason) => {
+                assert!(reason.contains("超过帧上限"), "reason: {reason}");
+            }
+            other => panic!("expected a violation, got {other:?}"),
+        }
+    }
+
+    /// 帧头行无上限 ⇒ 超长行也是违例(而不是把内存吃光)。
+    #[test]
+    fn an_oversized_header_line_is_a_violation() {
+        let mut head = String::from("X-Filler: ");
+        head.push_str(&"a".repeat(MAX_HEADER_LINE_BYTES + 16));
+        head.push_str("\r\n\r\n");
+        let mut cursor = std::io::BufReader::new(head.as_bytes());
+        match read_frame(&mut cursor) {
+            FrameRead::Violation(reason) => {
+                assert!(reason.contains("帧头行"), "reason: {reason}");
+            }
+            other => panic!("expected a violation, got {other:?}"),
+        }
+    }
+
+    /// 缺 `Content-Length` / 长度不是整数 / 载荷不是 UTF-8 ⇒ 都是**可见**的违例
+    /// (此前是静默当作 EOF 收工 ⇒ 「畸形输入 = 静默成功」)。
+    #[test]
+    fn malformed_headers_are_visible_violations() {
+        let mut cursor = std::io::BufReader::new(&b"X-Foo: 1\r\n\r\n"[..]);
+        assert!(matches!(read_frame(&mut cursor), FrameRead::Violation(_)));
+
+        let mut cursor = std::io::BufReader::new(&b"Content-Length: abc\r\n\r\n"[..]);
+        assert!(matches!(read_frame(&mut cursor), FrameRead::Violation(_)));
+
+        // 长度合法但载荷不是 UTF-8。
+        let mut cursor = std::io::BufReader::new(&b"Content-Length: 2\r\n\r\n\xff\xfe"[..]);
+        assert!(matches!(read_frame(&mut cursor), FrameRead::Violation(_)));
     }
 }

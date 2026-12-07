@@ -19,9 +19,13 @@ const K: [u32; 64] = [
 
 /// Compute the SHA-256 digest of `data`, lowercase hex encoded.
 pub fn sha256_hex(data: &[u8]) -> String {
-    let digest = sha256(data);
-    let mut out = String::with_capacity(64);
-    for b in digest {
+    hex(&sha256(data))
+}
+
+/// 字节 → 小写十六进制。
+pub fn hex(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len() * 2);
+    for b in data {
         out.push_str(&format!("{:02x}", b));
     }
     out
@@ -31,23 +35,105 @@ pub fn sha256_hex(data: &[u8]) -> String {
 /// `HMAC_SHA256` 需要字节形态做内 / 外层哈希(hex 往返是浪费);单一实现
 /// 两个消费者,杜绝副本漂移。`sha256_hex` 语义不变,既有调用方不受影响。
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize()
+}
 
-    // Message padding: append 0x80, zeros, then the 64-bit big-endian
-    // bit length, so the total is a multiple of 64 bytes.
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+/// [SR-024] **流式** SHA-256 —— 内容可以分多次喂进去,不必先拼成一个大
+/// `Vec<u8>`。
+///
+/// 用途:`stable.rs` 自底向上拼装节点的规范化 JSON 时,父节点的摘要输入是
+/// 「自己的片段 + 子节点已算好的片段」;子节点的片段**共享**而不是复制 ⇒
+/// 喂进哈希器的字节总量不变(子树摘要语义决定的固有下界),但**中间不再
+/// 物化**整棵子树的文本。`sha256(data)` 与本类型等价,既有调用方不受影响。
+pub struct Sha256 {
+    h: [u32; 8],
+    /// 未满一块的尾巴。
+    buf: [u8; 64],
+    buf_len: usize,
+    /// 已喂入的总字节数(末尾 64 位比特长度用)。
+    total: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
     }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
+}
 
-    let mut w = [0u32; 64];
-    for chunk in msg.as_chunks::<64>().0 {
+impl Sha256 {
+    pub fn new() -> Self {
+        Sha256 {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total: 0,
+        }
+    }
+
+    /// 喂入一段数据(可以分多次调用)。
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total = self.total.wrapping_add(data.len() as u64);
+
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+
+        while data.len() >= 64 {
+            let (block, rest) = data.split_at(64);
+            let mut b = [0u8; 64];
+            b.copy_from_slice(block);
+            self.compress(&b);
+            data = rest;
+        }
+
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    /// 收尾 ⇒ 32 字节摘要。
+    pub fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            for i in self.buf_len..64 {
+                self.buf[i] = 0;
+            }
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        for i in self.buf_len..56 {
+            self.buf[i] = 0;
+        }
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn compress(&mut self, chunk: &[u8; 64]) {
+        let mut w = [0u32; 64];
         for (i, word) in w.iter_mut().take(16).enumerate() {
             *word = u32::from_be_bytes([
                 chunk[i * 4],
@@ -65,8 +151,9 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
                 .wrapping_add(s1);
         }
 
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
-            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) = (
+            self.h[0], self.h[1], self.h[2], self.h[3], self.h[4], self.h[5], self.h[6], self.h[7],
+        );
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ (!e & g);
@@ -87,21 +174,15 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
             b = a;
             a = temp1.wrapping_add(temp2);
         }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
+        self.h[0] = self.h[0].wrapping_add(a);
+        self.h[1] = self.h[1].wrapping_add(b);
+        self.h[2] = self.h[2].wrapping_add(c);
+        self.h[3] = self.h[3].wrapping_add(d);
+        self.h[4] = self.h[4].wrapping_add(e);
+        self.h[5] = self.h[5].wrapping_add(f);
+        self.h[6] = self.h[6].wrapping_add(g);
+        self.h[7] = self.h[7].wrapping_add(hh);
     }
-
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
 }
 
 #[cfg(test)]
@@ -136,5 +217,20 @@ mod tests {
     #[test]
     fn different_inputs_different_hashes() {
         assert_ne!(sha256_hex(b"a"), sha256_hex(b"b"));
+    }
+
+    #[test]
+    fn streaming_matches_one_shot() {
+        // [SR-024] 流式接口与一次性接口必须逐字节一致 —— `stable.rs` 的
+        // 自底向上拼装靠它喂「自己的片段 + 子节点已算好的片段」。
+        let data: Vec<u8> = (0u8..=255).cycle().take(1000).collect();
+        let one_shot = sha256(&data);
+        for chunk_size in [1usize, 7, 63, 64, 65, 128] {
+            let mut h = Sha256::new();
+            for chunk in data.chunks(chunk_size) {
+                h.update(chunk);
+            }
+            assert_eq!(h.finalize(), one_shot, "chunk_size={chunk_size}");
+        }
     }
 }

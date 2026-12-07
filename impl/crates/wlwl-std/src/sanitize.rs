@@ -120,7 +120,7 @@ pub(crate) fn escape_str(s: &str) -> String {
 ///   (`crate::json::value_to_json`)**只收 `STRING` 键** ⇒ 含整数键的字典
 ///   (一个**合法值**!)会拿到原生诊断 `E0030` ⇒ 违 §13.4 的硬承诺。
 ///   ⇒ 本成员**本地**把非 `STRING` 键序列化成 JSON 对象键(见
-///   [`json_key_text`]),**不动** `std.json` 的共享语义。
+///   `json_key_text`),**不动** `std.json` 的共享语义。
 pub fn html_sanitize_script(
     host: &mut dyn StdHost,
     args: Vec<Value>,

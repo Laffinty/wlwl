@@ -2898,8 +2898,13 @@ fn builtin_slice(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
 }
 
 /// `CONCAT(a, b) -> ARRAY`: 拼接两个 ARRAY,返回新 ARRAY。
-/// 同时接受 STRING+STRING,返回 codepoint ARRAY (与 CODEPOINTS 一致)。
-/// spec §10.1 row 7 允许字符串拼接形式,我们采取宽松路径。
+///
+/// ⚠ [SR-032 · 2026-12-07] **两个 `STRING` 实参不再被接受** —— 规范 §18.3
+///   明写「`CONCAT` 的成员签名是 `CONCAT(a, b) -> ARRAY`(**两数组连接**,§10.4)
+///   ——**不是**字符串拼接;字符串拼接走 `+`」⇒ `STRING` 实参属**类型错**
+///   ⇒ 报 `E0030`(复用既有码,零新增诊断码)。
+///   迁移写法:字符串拼接 `CONCAT(a, b)` → `+(a, b)`;数组连接 `CONCAT(a, b)`
+///   → **不变**。
 fn builtin_concat(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
     if args.len() != 2 {
         return Err(arity_error("CONCAT", args.len(), 2));
@@ -2916,8 +2921,8 @@ fn builtin_concat(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> 
         //   逐字相同的类型错分支**。此前这一支对任何右操作数一律
         //   `push(copy_array_element(other))`(把标量塞进数组)⇒
         //   `CONCAT(acc, 5)` 在**识别命中**时得到 `[5]`,在**识别未命中**时
-        //   得到 `E0030: CONCAT: expected (ARRAY, ARRAY) or (STRING, STRING),
-        //   got (array, integer)` ⇒ 行为随「是否被识别成累加器」分叉 ⇒
+        //   得到 `E0030: CONCAT: expected (ARRAY, ARRAY), got (array, integer)`
+        //   ⇒ 行为随「是否被识别成累加器」分叉 ⇒
         //   违反 `ADR-0032` §1 判据①(规范 §10.1 row 7:`CONCAT(a,b)` 是
         //   **两数组连接**)。
         (Value::Cell(c), _) => {
@@ -2937,7 +2942,7 @@ fn builtin_concat(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> 
                     return Err(type_error(
                         "CONCAT",
                         format!(
-                            "expected (ARRAY, ARRAY) or (STRING, STRING), got ({}, {})",
+                            "expected (ARRAY, ARRAY), got ({}, {})",
                             type_name(&args[0]),
                             type_name(other),
                         ),
@@ -2953,16 +2958,13 @@ fn builtin_concat(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> 
             out.extend(wlwl_value::copy_array_elements(b));
             Ok(Outcome::normal(Value::Array(out)))
         }
-        (Value::String(a), Value::String(b)) => {
-            // [V-01] 计数点:展开 n + m 个码点 ⇒ 同样是 **n + m**。
-            let mut out = wlwl_value::string_codepoints(a);
-            out.extend(wlwl_value::string_codepoints(b));
-            Ok(Outcome::normal(Value::Array(out)))
-        }
+        // ⚠ [SR-032 · 2026-12-07] **(STRING, STRING) 这一支已被删除** ——
+        //   规范 §18.3 / §10.4:`CONCAT` 是**两数组连接**;字符串拼接走 `+`
+        //   ⇒ 两个 `STRING` 实参落到下面的兜底分支 ⇒ `E0030`。
         (other_a, other_b) => Err(type_error(
             "CONCAT",
             format!(
-                "expected (ARRAY, ARRAY) or (STRING, STRING), got ({}, {})",
+                "expected (ARRAY, ARRAY), got ({}, {})",
                 type_name(other_a),
                 type_name(other_b)
             ),
@@ -3008,6 +3010,13 @@ fn builtin_contains(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome
 
 /// `INDEX(arr, x) -> INTEGER / -1`: 找元素首次出现的 1-based index。
 /// 找不到返回 -1 (与 v0.2 历史兼容);spec §10.1 row 8 1-based 约定。
+///
+/// ⚠ [SR-032 · 2026-12-07] `STRING` 实参的坐标口径 = **码点**,不是字节 ——
+///   `String::find` 给的是**字节偏移** ⇒ 此前 `INDEX("héllo", "l")` 返回 4
+///   (字节),而其余字符串下标(`LEN` / `INDEX_GET` 的 `s[i]` / `SUB` /
+///   `PAD_*` / 标准库册 §6 的 `INDEX_OF`)全是**码点** ⇒ 同族两套语义。
+///   规范依据:语言核心册 §4.5「字符串接受整数索引,**按码点**返回单字符
+///   字符串」;标准库册 §6「**下标是码点不是字节**」⇒ 本条与全族对齐。
 fn builtin_index(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
     if args.len() != 2 {
         return Err(arity_error("INDEX", args.len(), 2));
@@ -3036,7 +3045,13 @@ fn builtin_index(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
                 }
             };
             match s.find(needle_str.as_str()) {
-                Some(i) => Ok(Outcome::normal(Value::Integer((i + 1) as i64))),
+                // ⚠ [SR-032] 字节偏移 → **码点**下标(1-based)。
+                //   `find` 返回的是**字符边界**上的字节偏移 ⇒ `s[..byte_off]`
+                //   切片安全;该前缀的码点数 = 码点坐标下的 0-based 下标。
+                Some(byte_off) => {
+                    let cp_index = s[..byte_off].chars().count() as i64 + 1;
+                    Ok(Outcome::normal(Value::Integer(cp_index)))
+                }
                 None => Ok(Outcome::normal(Value::Integer(-1))),
             }
         }
@@ -9464,17 +9479,43 @@ impl Evaluator {
         }
     }
 
-    /// Like `eval`, but suppresses the top-level `Return(Err(_)) → E0102`
-    /// promotion. Used when evaluating a module file, where returning an
-    /// ERR at the top is fine — the caller (an `IMPORT` site) will
-    /// see the ERR and §12.6 will propagate it transparently.
+    /// Evaluate a module file's top level. Like `eval`, but the **signal
+    /// 裁决口径必须与程序顶层逐字一致**(§6.4 / §8.5)。
+    ///
+    /// ⚠ [SR-035 · 2026-12-07] 此前这一条把 `Signal::Return(_)` 与
+    ///   `Signal::None` 合并成 `Ok(())` ⇒ **模块顶层的 `RETURN` 被静默吞掉**
+    ///   (模块加载成功、返回值丢弃、`RETURN` 之后的语句不再执行)。
+    ///   同一形态走**程序顶层**(`eval`)会报诊断 ⇒ **同族两套语义**。
+    ///   现在的口径 = **逐字镜像 `eval`**:
+    ///   - `RETURN <ERR 载荷>` ⇒ `E0102`(§8.5 顶层逃逸)—— 程序顶层同形态
+    ///     **先**判载荷再判信号,模块路径照抄同一优先级;
+    ///   - `RETURN <其它值>` ⇒ `E0014`(§6.4「RETURN 用在函数之外」)。
+    ///
+    ///   ⚠ 旧注释声称「模块顶层返回 ERR 是**可以的**,`IMPORT` 站点会看到
+    ///     这个 ERR 并按 §12.6 透明传播」—— **与实现事实不符**:本函数返回
+    ///     `WlwlResult<()>`,`Signal::Return` 里装的载荷**在此被丢弃**,
+    ///     `IMPORT` 站点**看不到**任何东西 ⇒ 那条「传播」从未发生。
     fn eval_module(&mut self, expr: &Expr) -> WlwlResult<()> {
         let outcome = self.eval_top_level(expr)?;
         // [v1.0 spec §8.6.2 第 3 项] 模块顶层是一个作用域(§3.2)⇒ 作用域
         // 结束时仍有绑定持有未消费 `ERR` ⇒ 丢弃点。
         self.check_global_scope_end(expr.span())?;
         match outcome.signal {
-            Signal::None | Signal::Return(_) => Ok(()),
+            Signal::None => Ok(()),
+            // ⚠ [SR-035] 与 `eval` 的 `Signal::Return(Value::Err(payload))`
+            //   那一支**逐字同款**(同码 `E0102`、同措辞、同优先级)。
+            Signal::Return(Value::Err(payload)) => Err(self.diag(
+                ErrorCode::E0102,
+                format!("unhandled ERR escaped to top level: {}", payload.display()),
+                expr.span().clone(),
+            )),
+            // ⚠ [SR-035] 与 `eval` 的 `Signal::Return(_)` 那一支**逐字同款**
+            //   (同码 `E0014`、同措辞)⇒ 模块顶层不再静默加载成功。
+            Signal::Return(_) => Err(self.diag(
+                ErrorCode::E0014,
+                "RETURN used outside a function".to_string(),
+                expr.span().clone(),
+            )),
             Signal::Break | Signal::Continue => Err(self.diag(
                 ErrorCode::E0014,
                 "BREAK or CONTINUE used outside a loop".to_string(),
@@ -9809,6 +9850,26 @@ impl Evaluator {
                 let o = self.eval_expr(value)?;
                 if o.signal != Signal::None {
                     return Ok(o);
+                }
+                // ⚠ [SR-037 · 2026-12-07] 规范 §8.4 明写「`PANIC(msg)`,`msg`
+                //   **必须**是字符串或字典」⇒ 实参类型错 = `E0030`。
+                //   此前**不校验** ⇒ `PANIC(42)` / `PANIC(TRUE)` / `PANIC([1,2])`
+                //   也报 `E0100`(把类型错伪装成「用户主动 panic」)⇒ 与同族
+                //   `ERR(e)`(§8.1)**已有**的 `E0030` 校验**两套语义**。
+                //   ⚠ **复用既有码 `E0030`**(零新增诊断码),校验形态与
+                //   `Expr::Err` 那一支**逐字同款**(同码、同措辞、同位置)。
+                match &o.value {
+                    Value::String(_) | Value::Dict(_) => {}
+                    other => {
+                        return Err(self.diag(
+                            ErrorCode::E0030,
+                            format!(
+                                "PANIC message must be STRING or DICT, got {}",
+                                type_name(other)
+                            ),
+                            expr.span().clone(),
+                        ));
+                    }
                 }
                 // PANIC: an unrecoverable error. Emit E0100 with the panic
                 // message as the diagnostic message.
@@ -25354,15 +25415,16 @@ TYPE(v);
             run("CONCAT([], [1]);").unwrap(),
             Value::Array(vec![Value::Integer(1)])
         );
-        let v = run(r#"CONCAT("ab", "cd");"#).unwrap();
+        // ⚠ [SR-032 · 2026-12-07] **两个 `STRING` 实参不再被接受** ——
+        //   规范 §18.3 / §10.4:`CONCAT` 是**两数组连接**(不是字符串拼接;
+        //   字符串拼接走 `+`)⇒ `STRING` 实参属**类型错** ⇒ `E0030`。
+        //   (此前这一支返回**码点数组** ⇒ 与规范分叉。)
+        let err = run(r#"CONCAT("ab", "cd");"#).unwrap_err();
+        assert_eq!(err.diagnostic().code, ErrorCode::E0030);
+        // 迁移写法:字符串拼接走 `+` ⇒ 值逐字不变。
         assert_eq!(
-            v,
-            Value::Array(vec![
-                Value::Integer(97),
-                Value::Integer(98),
-                Value::Integer(99),
-                Value::Integer(100)
-            ])
+            run(r#"+("ab", "cd");"#).unwrap(),
+            Value::String("abcd".to_string())
         );
         let err = run("CONCAT(1, 2);").unwrap_err();
         assert_eq!(err.diagnostic().code, ErrorCode::E0030);

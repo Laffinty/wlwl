@@ -367,6 +367,24 @@ sync 握手形态在修复树上同样再停泊，不可用作判据）；单层
 
 ⚠ **跨仓/邻仓遗留（不在本轮授权内，未动）**：`impl/ext/wlwl-tls-ext/tests/common/mod.rs:222` 有一份**镜像宿主旧行为**的 fixture（`"kind": "extension_error"`）—— 该 crate 是**独立 workspace**、且它是扩展**自带**载荷的测试替身、不经宿主 `interpret` ⇒ **不受本次改动影响、不会变红**，但口径已分叉，需另行同步；规范仓 `wlwl-spec-v1` 若已明文扩展 `ERR` 载荷形状，亦需同步订正。
 
+### 十六、裁决「修」的第三批落地：SR-024 / SR-032 / SR-035 / SR-037 / SR-056
+
+> 输入 = §13 裁决台账里判为「**修**」的五条。**版本口径**：其中四条是**行为变更** ⇒ 与 §十四/§十五 同批落 **0.13.0 口径**；本轮**不发版、不打 tag**，`impl/Cargo.toml` **不动**。
+
+| 项 | 类别 | 变更 | 迁移写法 |
+|---|---|---|---|
+| **SR-032** `CONCAT(String,String)` / `INDEX(String)` | **breaking** | `CONCAT` **删掉 `(STRING, STRING)` 支** ⇒ 两个字符串实参报 **`E0030`**（既有码，零新增）；错误文案收窄为「expected (ARRAY, ARRAY)」。`INDEX(String)` 由**字节偏移**改**码点坐标**（`s[..byte_off].chars().count() + 1`，1-based）⇒ 与 `LEN` / `s[i]` / `SUB` / `PAD_*` / `INDEX_OF` 全族对齐 | 字符串拼接 `CONCAT(a,b)` → **`+(a,b)`**；数组连接 `CONCAT(a,b)` 不变；`INDEX("héllo","l")` 由 **4**（字节）变 **3**（码点） |
+| **SR-035** 模块顶层吞 `Signal::Return` | **breaking** | `eval_module` 逐字镜像程序顶层：`RETURN <ERR 载荷>` ⇒ **`E0102`**（§8.5 顶层逃逸，先判载荷再判信号）；`RETURN <其它值>` ⇒ **`E0014`**（§6.4）。⚠ 旧注释声称「IMPORT 站点会看到这个 ERR 并按 §12.6 传播」——**与实现事实不符**（载荷在 `eval_module` 就被丢弃，IMPORT 站点看不到）⇒ 那条「传播」从未发生 | 模块顶层的 `RETURN` 原本被静默吞掉 ⇒ 现在会**报错**。把顶层 `RETURN` 挪进函数体（`RETURN` 本就只该在函数内用） |
+| **SR-037** `PANIC(msg)` 实参校验 | **breaking** | `msg` 必须是 STRING/DICT，违例报**既有 `E0030`**（零新增码；照抄同族 `ERR(e)` 的校验体例） | `PANIC(123)` 之类原本能过的程序现在报 `E0030` ⇒ 改成 `PANIC("…")` 或 `PANIC([kind: …])` |
+| **SR-056** LSP 帧上限 | **breaking**（对 LSP 客户端） | `read_frame` 的**三处无上限读取**收口：帧载荷长度**先**与 `MAX_FRAME_BYTES`（**16 MiB**）比、超限**在分配之前**返回违例；帧头行改 `read_line_bounded`（上限 8 KiB）；载荷非 UTF-8 不再**静默**当 EOF。违例 ⇒ 走 LSP 既有的 `window/logMessage`（`type: 1`）报出原因 ⇒ **终止该连接** ⇒ 退出码 **3**（§11.4「读不出来的文本」），**不 abort**、不新增任何 E/W 码 | 畸形帧（超大 `Content-Length` / 超长头行 / 非 UTF-8 载荷）原先会让进程**被 abort 掉**（诊断随之丢失），现在会收到一条 `window/logMessage` 且进程以 3 退出 |
+| **SR-024** `stable_tree` O(n²) | 非破坏 | 值树只建一次、每个节点只序列化**自己那部分**、子节点规范化文本**自底向上复用** ⇒ 重扫与重复物化降到 O(n)。⚠ **摘要字节一个都没变**（每个节点的 `hash` 仍覆盖整棵子树 —— `ast_schema_version "0.4.0"` 的可观察行为）⇒ 摘要字节总量仍 O(n·d)，**那是语义决定的固有下界** | 无（纯内部性能） |
+
+**契约与门禁（实测）**
+
+- **SR-032/035/037**：`impl/crates/wlwl-eval/tests/sr032_035_037_semantics_contract.rs`（**29 例**）—— 我独立复跑 **29 passed / 0 failed**；`cargo test --locked -p wlwl-eval --lib` **922 passed / 0 failed**（含被翻转的既有内嵌用例 `b12_concat_array_and_string`）。
+- **SR-024**：`impl/crates/wlwl-ast/tests/stable_work_guard.rs`（确定性工作量计数，**线程局部**，四个计数器各有下界断言 + 线性上界 `≤8×N` / `≤128×N`；测量跑在 256 MiB 栈的大线程上）与 `tests/stable_byte_identity.rs`（**摘要逐字节不变**）。我独立复跑的读数：N=1000 ⇒ `value_nodes_scanned=4902`（≈4.9×N）/ `canonical_bytes_serialized=83759`（≈84×N）/ `hashed_bytes=1093676`；N=10000 ⇒ `49698` / `855346` / `33398106` ⇒ **重扫与物化线性，摘要字节按深度增长**。`cargo test --locked -p wlwl-ast` **94 passed / 0 failed**。
+- **SR-056**：`impl/crates/wlwl-cli/tests/lsp_frame_limit_contract.rs`（**3 例**：超大 `Content-Length` ⇒ 退出码 3 + 有诊断；超长头行 ⇒ 同；**合法帧不误伤**）+ `lsp.rs` 内联单测 4 例。**负向验证**：违规路径改回「静默退出」的旧行为 ⇒ **2 例必红**（`expected exit 3, got 0`），「合法帧仍被服务」保持绿 ⇒ 守卫不是死测试；复原后 3 绿。
+
 ## [v0.12.1] — 2026-11-01（**正式版** · 第三方独立审计落地批 · **五处行为破坏性变更**）
 
 > ⚠ **本段是 `v0.12.1` 的正式版发布说明**（先前四个 `v0.12.1_rc*` 是同一版本线的

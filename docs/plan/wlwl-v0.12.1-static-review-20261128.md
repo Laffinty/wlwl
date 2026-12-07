@@ -201,6 +201,10 @@
 - **SR-022**｜`expect_specific` 每次调用无条件 `clone` + `format!` —— `parser/lib.rs:630-631`、`:775`。解析主通道每个标点白付一次 Debug 格式化分配。修：`actual` 移入错误分支、判别匹配用 `mem::discriminant`。
 - **SR-023**｜`render_float` 对非有限浮点输出 `inf.0`，fmt 输出不可再解析 —— `formatter/lib.rs:379-386`；入口可达（`"1e999".parse::<f64>()` = Ok(inf)，lexer :462-471）。`fmt --check` 会把这类文件判偏离。修：非有限浮点显式拒绝并给诊断。
 - **SR-024**｜`stable_tree` 逐节点整子树序列化 + 逐子树重扫 ⇒ O(n²) 哈希成本 —— `ast/stable.rs:82-103`、`:230-235`。万节点级 doc-id 生成开销显著。修：自底向上复用子结果。
+  - ✅ **已修 2026-12-07（自底向上复用子结果）**：整棵树的**值树只建一次**；每个节点只序列化**自己那部分**（子节点槽位临时换成占位串），子节点的规范化文本**自底向上复用**（片段共享、不复制）⇒ 序列化 / 重扫工作量降到 O(n)。⚠ **摘要字节一个都没变**：每个节点的 `hash` 仍覆盖**整棵子树**（改任何后代都改摘要 —— 这是 `wlwl ast` 以 `ast_schema_version "0.4.0"` 对外发布的**可观察行为**）⇒ 摘要字节总量仍是 O(n·d)，**那是语义决定的固有下界，不是本次缺陷**；本次消掉的是「同一份字节被**反复**序列化 / **反复**重扫」那一份。
+  - **确定性工作量计数**（**线程局部**，照 `wlwl_value::ValueWorkCounters` 体例；**不看墙钟比值**）：计量点收在 `strip_spans`（值树重扫）/ `canonical_text`（规范化文本物化）/ `hash_canon`（喂进 SHA-256 的字节数）三个**原语内部**。**我独立复跑的实测读数**：N=1000 ⇒ `value_nodes_scanned=4902`（≈4.9×N）、`canonical_bytes_serialized=83759`（≈84×N）、`hashed_bytes=1093676`（≈1094×N）；N=10000 ⇒ `49698`（≈5.0×N）、`855346`（≈86×N）、`33398106`（≈3340×N）⇒ **重扫与重复物化都是线性**（守卫上界 `≤8×N` / `≤128×N`），**摘要字节按深度增长**（守卫下界 `hashed_bytes ≥ canonical_bytes_serialized`）。
+  - **两个契约**：`impl/crates/wlwl-ast/tests/stable_work_guard.rs`（工作量线性性；四个计数器各有**下界 > 0** 断言；测量跑在 256 MiB 栈的大线程上，因为旧实现的树深 Θ(n)）与 `impl/crates/wlwl-ast/tests/stable_byte_identity.rs`（**摘要逐字节不变**，基线是修复前抓的）。**门禁**：`cargo test --locked -p wlwl-ast` **94 passed / 0 failed**（含两份新守卫）；我独立复跑两份守卫均绿。
+  - ⚠ **「修复前」那一侧我未独立复现**（要回退整份实现才能测）⇒ 标为**未独立复核**；「修复后线性」这一侧是我实测的。⚠ `sha256.rs` 是**扩展仓内已有的**实现（本次只加**流式**接口），未重复造轮子。
 - **SR-025**｜数组/字典/模式/子句表/导入名表接受尾逗号，接受面超出附录 A.2 且族内口径不一 —— `parser/lib.rs:2580-2584`、`:1177-1199`、`:1803-1810`、`:2085-2091`。修：登记为宽容扩展或统一收紧（报 E0012）—— 属裁决项。
   - ✅ **已修 2026-12-07（裁决：统一收紧，报**既有 `E0012`**，零新增码）**：附录 A.2 的六个列表产生式（`ArrayLit` / `DictLit` / `ClauseArray` / `name_array` / `ArrayPattern` / `DictPattern`）一律把元素表写成 `X { "," X }` ⇒ **逗号只作分隔符、终结不了列表** ⇒ 尾逗号**没有产生式**。**逐处核实后的处置**：数组字面量 · 字典字面量 · 数组模式 · 字典模式 · `MATCH` 子句表 —— 由**接受**改为**拒绝**（`E0012`，诊断指向那个逗号）；导入名表（`IMPORT`/`EXPORT`/`SEALED`）**本就拒绝** ⇒ 只把诊断码由 `E0010` **对齐**为 `E0012`（接受面不变）。⚠ `E0012` 的静态提示语是「missing `,` between arguments」，对尾逗号**不适用** ⇒ 新增 `err_trailing_comma()` 挂**贴题 note**（**仍是既有码**，不新增）。⚠ **有意保留的族边界**：`MATCH` 子句的**体**不是列表（`Clause = "[" Pattern "," Expression "]"`）⇒ `[1, "a",]` 里那个逗号仍报 `E0011`；圆括号族（`F(1,)`）仍报 `E0010`（不在本条范围）。
   - **契约**：`impl/crates/wlwl-parser/tests/sr025_026_parser_contract.rs`（**14 例**，含一条**机器守卫**逐字比对附录 A.2 的六条产生式 ⇒ 规范一改测试先红）。**负向验证**：五处改回缺陷形态 ⇒ **3 例必红**（`expected a parse error, but the source parsed: "LET(x, [1, 2,]);"`），而 SR-026 的 4 例**保持绿** ⇒ 两族互不串味；复原后 14/14 绿。
@@ -220,15 +224,20 @@
 - **SR-030**｜`INT` 对恰为 2^63 的 FLOAT 差一漏判：饱和转型成 `i64::MAX` 而非 E0035 —— `lib.rs:1924-1936`（`> i64::MAX as f64` 应为 `>=`，且注释里「wrapping cast ⇒ i64::MIN」的说法已过时）。
 - **SR-031**｜`REPEAT` / `PAD_*` 对超大 n 直接分配 ⇒ allocator abort（非 panic、无诊断、退出码无归属）—— `lib.rs:2086-2122`。修：`n * len` 超阈值报 E0035，或登记口径。
 - **SR-032**｜`CONCAT(String,String)` 返回码点数组（§18.3 明文 CONCAT 是两数组连接，非字符串拼接）+ `INDEX(String)` 用字节位置（其余字符串下标全为码点坐标）—— `lib.rs:2926-2931`、`:2995-3012`。是否属「保留的兼容行为」未见于登记。修：报 E0030 / 换码点坐标，或登记。
+  - ✅ **已修 2026-12-07（裁决：收敛到规范口径）**：① `CONCAT` **删掉 `(STRING, STRING)` 那一支** ⇒ 两个字符串实参落到既有类型错分支 ⇒ **`E0030`**（**零新增码**）；错误文案同步收窄为「expected (ARRAY, ARRAY)」（原来那句「or (STRING, STRING)」正是被删的宽松路径的自述）。② `INDEX(String)` 由**字节偏移**改为**码点坐标**（`s[..byte_off].chars().count() + 1`，1-based；`find` 给的字节偏移必落在字符边界上 ⇒ 切片安全）。规范依据：§18.3 / §10.4（`CONCAT` 是两数组连接，字符串拼接走 `+`）· §4.5（字符串整数索引**按码点**）· 标准库册 §6（下标是码点不是字节）⇒ 与 `LEN` / `INDEX_GET` 的 `s[i]` / `SUB` / `PAD_*` / `INDEX_OF` **全族对齐**，消除同族两套语义。
+  - **迁移写法**：字符串拼接 `CONCAT(a, b)` → **`+(a, b)`**；数组连接 `CONCAT(a, b)` **不变**；`INDEX("héllo", "l")` 的返回值由 **4（字节）** 变为 **3（码点）**。
+  - **契约**：`impl/crates/wlwl-eval/tests/sr032_035_037_semantics_contract.rs`（**29 例**，三条合表）。**门禁**：我独立复跑契约 **29 passed / 0 failed**；`cargo test --locked -p wlwl-eval --lib` **922 passed / 0 failed**（含被翻转的既有内嵌用例 `b12_concat_array_and_string` ⇒ 从「钉旧行为」改成「钉新行为」）。
 - **SR-033**｜求值热路径无谓深拷贝：变量读 clone 整值（Array 深拷）、每次调用克隆全部 caller 作用域表、闭包创建克隆全环境 —— `lib.rs:9457` + `wlwl-value/lib.rs:1736`、`:12547`、`:9657`。大数组在循环里每读一次深拷一次。修：Array/String 走 `Rc` + 写时复制（字典已是该形状）；调用帧共享。
 - **SR-034**｜闭包捕获环境构成 Rc 强引用环（f → env(全局 scope) → cell(f) → f），顶层递归函数按份泄漏环境 —— `lib.rs:9654-9658` + `wlwl-value/lib.rs:1525-1528`。长驻程序按全局绑定数放大。修：特定绑定降 `Weak` 或登记为已知偏差。
 
 ### A3 错误模型
 
 - **SR-035**｜模块顶层静默吞掉 `Signal::Return`（与程序顶层行为不一致）—— `lib.rs:9376-9387`。同一形态走程序入口报 E0102/E0014，走模块加载成功。修：对 Return 至少报 E0014，或登记为 IMPORT 转发的有意设计。
+  - ✅ **已修 2026-12-07（裁决：修）**：`eval_module` 现在**逐字镜像程序顶层**（`eval`）的信号裁决：① `RETURN <ERR 载荷>` ⇒ **`E0102`**（§8.5 顶层逃逸；程序顶层**先判载荷再判信号**，模块路径照抄同一优先级）；② `RETURN <其它值>` ⇒ **`E0014`**（§6.4「RETURN 用在函数之外」）。⚠ 原注释声称「模块顶层返回 ERR 是可以的，`IMPORT` 站点会看到这个 ERR 并按 §12.6 透明传播」—— **与实现事实不符**：`eval_module` 返回 `WlwlResult<()>`，`Signal::Return` 里装的载荷**在此被丢弃**，`IMPORT` 站点**看不到**任何东西 ⇒ 那条「传播」**从未发生** ⇒ 本条是**收口**（此前模块加载静默成功、`RETURN` 之后的语句不再执行）。**契约**：同上文件（`sr035_program_top_level_return_codes_are_the_baseline` / `sr035_program_top_level_break_is_still_e0014` / `sr035_return_inside_a_function_is_unaffected`）**29 例绿**（我独立复跑）；`wlwl-eval --lib` **922/0**。
 - **SR-036**｜X-31 措辞残留：`EXPECT_ERR` 两处注释仍写「OK(载荷)」，代码已是 OK(整个 ERR) —— `wlwl-std/src/test_native.rs:12`、`:99-105`。防下一个读者按旧措辞「修」代码。
   - ✅ **已修 2026-12-06**：实测残留 **7 处**（报告只记 2 处）—— `test_native.rs` 2 处 + `wlwl-std/src/lib.rs:329-330` + `wl/std/test.wll` 3 处 + `wlwl-eval/tests/test_contract.rs:7`；全部改成 `OK(x)`（`OK` 分支里装的是**整个 `ERR` 值**，依一致性册 X-31 / 总纲 D-25）。零行为改动。
 - **SR-037**｜`PANIC(msg)` 不校验 `msg` 是 STRING/DICT（§8.4「必须是」）—— `lib.rs:9716-9725`；同族 `ERR(e)` 有 E0030 校验。违例诊断码规范未定 ⇒ 修法或登记需一次口径确认。**疑似**（条款歧义）。
+  - ✅ **已修 2026-12-07（裁决：复用既有 `E0030`）**：`PANIC(msg)` 校验 `msg` 是 STRING/DICT，违例报 **`E0030`**（**零新增码**；照抄同族 `ERR(e)` 的既有校验体例 ⇒ 不留两套口径）。**契约**：同上文件（`sr037_panic_accepts_string_and_dict` / `sr037_panic_rejects_non_string_dict_payloads` / `sr037_err_payload_type_gate_is_unchanged`）**29 例绿**（我独立复跑）。
 - **SR-038**｜`W0001` 枚举注释陈旧（仍写 "undefined name (read)"，实际发射点全是清单体检）—— `wlwl-error/lib.rs:208`。
   - ✅ **已修 2026-12-06**：注释改为「清单体检：`wlwl.toml` 不可用 / `[features]` 未知键 / 值形状非法（位置 `0:0`）」。实测 `wlwl-parser` 全仓**无** `W0001` 发射，「未定义名字」是运行期 `E0020`（`wlwl-parser/src/lib.rs:42`）。✅ **同族已修（2026-12-06 第二批）**：实测同族共 **3 处** —— `wlwl-types/src/diag.rs:30-32`、`wlwl-types/src/check.rs:17-18`、`wlwl-cli/src/lsp.rs:178-182`，全部订正为「`wlwl_parser::lint` 只发 `W0010`/`W0011`/`W0012`；`W0001` 是 `wlwl-cli` 的清单体检码（`collect_static_diagnostics` → `load_features`，位置 `0:0`）；未定义名字是运行期 `E0020`」。
 
@@ -278,6 +287,10 @@
 
 - **SR-055**｜扩展命名空间内重复成员名静默覆盖 —— `wlwl-ext/src/registry.rs:158-197`。命名空间重名报错、成员重名沉默，行为不对等。修：`insert` 返回 `Some` 时报契约错误。
 - **SR-056**｜LSP `read_frame` 按 `Content-Length` 无上限分配 —— `cli/src/lsp.rs:791-812`。畸形帧声明巨量长度 ⇒ abort 杀死 LSP。修：设帧上限（如 16 MiB）；`read_line` 限长。
+  - ✅ **已修 2026-12-07（裁决：修；由主控亲手实现 —— 原派工 agent 撞 Token Plan 上限死在调研阶段）**：**三处无上限读取**全部收口 —— ① 帧载荷长度：`Content-Length` **先**与 `MAX_FRAME_BYTES`（**16 MiB**）比，超限**在分配之前**就返回违例（分配完再报错，那正是 abort 的成因）；② 帧头行：`read_line` 对行长无上限 ⇒ 改 `read_line_bounded`（逐字节读 + `MAX_HEADER_LINE_BYTES` = 8 KiB 上限）；③ 载荷不是合法 UTF-8 ⇒ 此前**静默**当作 EOF 收工 ⇒ 现在同样是**可见**的违例。
+  - **违例的行为链**（逐字）：`read_frame` 返回 `FrameRead::Violation(reason)` ⇒ `Server::run()` 走 LSP **既有的** `window/logMessage` 通道（`type: 1` = Error）把原因报出去 ⇒ **终止这条连接** ⇒ 退出码 **3**（语言核心册 §11.4「读不出来的文本」）。⚠ **不 abort**（allocator abort / panic / 信号死都没有）⇒ §11「失败可见」成立：**进程死掉诊断就丢了**。⚠ **零新增 E/W 诊断码**：`window/logMessage` 是 LSP 的**传输层**通道，不是语言诊断 ⇒ 不进码表。
+  - **契约**：`impl/crates/wlwl-cli/tests/lsp_frame_limit_contract.rs`（**3 例**）：① 超大 `Content-Length`（声明 1 TiB）⇒ 退出码 3 + 有 `window/logMessage` 且文案点名「超过帧上限」；② 超长帧头行 ⇒ 退出码 3 + 文案点名「帧头行」；③ **合法帧不误伤**（`initialize` 仍正常服务、退出码 0）。**负向验证**：把违规路径改回「静默退出」的旧行为 ⇒ **2 例必红**（`expected exit 3, got 0`），「合法帧仍被服务」那条保持绿 ⇒ 守卫不是死测试；复原后 3 绿。
+  - **门禁**：契约 **3 passed / 0 failed**（我独立复跑两次：修测试助手前一次因助手自身 bug 误红、修正后绿）；另加 `lsp.rs` 内联单测 4 例（正常帧 / 超限长度 / 超长头行 / 三种畸形头 ⇒ 可见违例）。
 - **SR-057**｜LSP 在未 `shutdown` 时收到 `exit` 也返回成功退出码（LSP 规范要求非零）—— `cli/src/lsp.rs:127-134`、`:88-90`。
 - **SR-058**｜`PROCESS_RUN` 超时路径的 `taskkill` 经 PATH/CWD 解析 —— `process.rs:230-237`（机制本身是 §19.3 钦定，合规；仅解析面）。修：`%SystemRoot%\System32\taskkill.exe` 全限定。
 - **SR-059**｜扩展成员无载荷时的 `ERR` 载荷是字符串而非字典（std 全域 `{kind, op, reason}` 形状的孤例）—— `registry.rs:282-290`。修：统一为 `ERR([kind: "ExtensionError", …])`。
@@ -373,12 +386,12 @@
 | 批次二 | SR-017 | ✅ 已修（2026-11-30，**直接修**而非登记） |
 | 批次二 | SR-013 | ❌ 核实**不属实**（2026-11-30，实现不改） |
 | 批次二 | SR-025 + SR-026 | ✅ **已修**（2026-12-07：尾逗号收紧报既有 `E0012` / 字节串可作模式） |
-| 批次二 | SR-032 / SR-035 + SR-037 | 🔄 **实施中**（2026-12-07 裁决为「修」，agent 在跑） |
+| 批次二 | SR-032 / SR-035 + SR-037 | ✅ **已修**（2026-12-07：CONCAT/INDEX 收敛到规范口径 · 模块顶层 Return 镜像程序顶层 · PANIC 实参校验） |
 | 批次二 | SR-018 | 📌 **登记待办**（§11.1 裁决：需给 `Value` 定哈希语义 + 规范侧订正 ⇒ 本轮不实现） |
 | 批次三 | SR-014 / 015 / 016（并发三条）+ 2 条核实新发现 | ✅ **已修**（2026-11-30 / 12-01） |
 | 批次三 | SR-044（check 指数展开）/ SR-053（regex PRIO 塌缩） | ✅ **已修**（2026-12-07：纯记忆化 / 定案后修） |
-| 批次三 | SR-006 / SR-033 / SR-042 / SR-024 / SR-051 / 规范侧 SR-043 | ⬜ **未开工**（SR-006 需新诊断码 + 规范条款；SR-033/042/024 需 ADR；**SR-024 🔄 进行中 2026-12-07**） |
-| 批次三 | SR-056（LSP 帧上限） | 🔄 **实施中**（2026-12-07 裁决为「修」，agent 在跑） |
+| 批次三 | SR-044（check 指数展开）/ SR-053（regex PRIO 塌缩）/ SR-024（stable_tree O(n²)）/ SR-056（LSP 帧上限） | ✅ **已修**（2026-12-07：纯记忆化 / 定案后修 / 自底向上复用 / 帧上限收口） |
+| 批次三 | SR-006 / SR-033 / SR-042 / SR-051 / 规范侧 SR-043 | ⬜ **未开工**（SR-006 需新诊断码 + 规范条款；SR-033/042 需 ADR） |
 | P2 | SR-027 | ✅ 已修（2026-11-30，记作 SR-007b；本次回填） |
 | P2 | SR-060（**2026-12-07 新发现**，总数 59 → 60） | ✅ 已修（生成器默认路径不再依赖 CWD） |
 | P2 | 其余 37 条 | ⬜ 未开工 |
