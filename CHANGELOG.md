@@ -385,6 +385,20 @@ sync 握手形态在修复树上同样再停泊，不可用作判据）；单层
 - **SR-024**：`impl/crates/wlwl-ast/tests/stable_work_guard.rs`（确定性工作量计数，**线程局部**，四个计数器各有下界断言 + 线性上界 `≤8×N` / `≤128×N`；测量跑在 256 MiB 栈的大线程上）与 `tests/stable_byte_identity.rs`（**摘要逐字节不变**）。我独立复跑的读数：N=1000 ⇒ `value_nodes_scanned=4902`（≈4.9×N）/ `canonical_bytes_serialized=83759`（≈84×N）/ `hashed_bytes=1093676`；N=10000 ⇒ `49698` / `855346` / `33398106` ⇒ **重扫与物化线性，摘要字节按深度增长**。`cargo test --locked -p wlwl-ast` **94 passed / 0 failed**。
 - **SR-056**：`impl/crates/wlwl-cli/tests/lsp_frame_limit_contract.rs`（**3 例**：超大 `Content-Length` ⇒ 退出码 3 + 有诊断；超长头行 ⇒ 同；**合法帧不误伤**）+ `lsp.rs` 内联单测 4 例。**负向验证**：违规路径改回「静默退出」的旧行为 ⇒ **2 例必红**（`expected exit 3, got 0`），「合法帧仍被服务」保持绿 ⇒ 守卫不是死测试；复原后 3 绿。
 
+### 十七、CI 红门禁链的实测归因（2026-12-07 · 逐次查证）
+
+> **起因**：查远端 CI 发现 **`#352`–`#359` 连续 8 次全红，且每次红在不同的门禁**。此前**无人记录**这件事。完整表格见审计报告 **§11.3**。
+
+| 门禁 | 红在哪几次 | 归因 | 处置 |
+|---|---|---|---|
+| `cargo fmt --check` | #356 / #357 / #358 | **我的责任**：加 SR-060 守卫后只复跑了测试、**漏跑 fmt** ⇒ `gen_appendix_g.rs:89` 超长未折行 | ✅ 已修（`696e40c`）—— CI **#359 的 fmt 步已通过**（该 run 的失败步从 #9 移到 #11） |
+| `cargo doc --no-deps -D warnings` | #355 / #359 | **7 处文档链接指向私有项**：`matchx.rs`（`LitKey::Num`/`NumKey`）、`stable.rs` ×4（`strip_spans`/`canonical_text`/`hash_canon`/`build_node`）、`sanitize.rs`（`json_key_text`） | ✅ 已修（`9e7296e`）—— 本机 `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps` 复现 exit 101 → 修后 **exit 0** |
+| `cargo-deny check` | #352 / #353 / #354 | **依赖漂移**：`serde_json` 两条漏洞公告（`RUSTSEC-2026-0649` / `RUSTSEC-2026-0650`）。根因 = **`impl/Cargo.lock` 不入库** ⇒ CI 每次重新解析 ⇒ crates.io 一发新版就吸进来。补丁版 **`serde_json 1.0.157` 于 2026-12-07 03:08 UTC 发布**（公告 0649 明写 fixed in 1.0.157） | **无需改代码** —— CI 的全新解析会取到补丁版。⚠ 本机 registry 是 **tsinghua 镜像**、滞后 crates.io 数小时 ⇒ 本机暂时拉不到 1.0.157 ⇒ **本机 cargo-deny 仍红是环境滞后，不是仓库缺陷** |
+
+⚠ **治理隐患（登记待办，不在本轮授权内）**：每次推送远端都提示 `Bypassed rule violations … 4 of 4 required status checks are expected` ⇒ **分支保护的必需检查一直被绕过** ⇒ 红门禁拦不住推送，这解释了「连续 8 次全红却仍在推」。是否收紧（禁止绕过 / 要求全绿才许推）属仓库治理决策。
+
+⚠ **据此更正一句此前的话**：「push 后 CI 三平台是首个完整全量检查」在本轮**不成立** —— CI 从 #352 起就没绿过，**审计批（P0 3 条 + P1 18 条）从未拿到过一次 CI 全绿读数**。这是本轮最重要的治理发现。
+
 ## [v0.12.1] — 2026-11-01（**正式版** · 第三方独立审计落地批 · **五处行为破坏性变更**）
 
 > ⚠ **本段是 `v0.12.1` 的正式版发布说明**（先前四个 `v0.12.1_rc*` 是同一版本线的

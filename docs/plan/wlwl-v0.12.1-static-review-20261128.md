@@ -452,6 +452,29 @@
 - **全量验收交给 CI 三平台**（唯一可复现的全量判据）；**本机只跑相关 target**（改动涉及哪个 crate 就跑哪个 crate 的 tests，单次 1~3 分钟可接受）。
 - ⚠ **禁止**用「直接跑 `target/debug/deps/*.exe`」的方式做门禁：那样会缺 cargo 提供的构建前置（实测 18 个 target 假失败于 `wlwl binary not found`），且 bin 目标会被执行（`gen-appendix-g` 曾因此在源码树里写出散落副本 —— 已由 **SR-060** 修掉）。
 
+### 11.3 CI 红门禁链的实测归因（2026-12-07 · 逐次查证）
+
+> **起因**：业主问「健康可控吗」⇒ 去查远端 CI，发现 **`#352` 起到 `#359` 连续 8 次 CI 全红**，且**每次红在不同的门禁**。本节把每一次的红、归因、处置写成可复现的记录 —— 因为「CI 全红」这件事本身此前**无人记录**。
+
+| run | 提交 | 红在哪个门禁 | 归因 | 状态 |
+|---|---|---|---|---|
+| #352 | `45216a1` 审计报告 | `cargo-deny check` | 依赖漂移（见下 ③） | 随 ③ 一并消解 |
+| #353 | `6017344` SR-001 | `cargo-deny check` | 同上 | 同上 |
+| #354 | `e517eee` SR-002/003 | `cargo-deny check` | 同上 | 同上 |
+| #355 | `b78967a` SR-014/015/016 | `cargo doc --no-deps -D warnings` | **文档链接指向私有项**（见下 ②） | ✅ 已修 |
+| #356 | `3dc3acd` 裁决台账 | `cargo fmt --check` | **我的 SR-060 守卫未按 rustfmt 折行**（见下 ①） | ✅ 已修（`696e40c`） |
+| #357 | `87c9217` SR-025/026 | `cargo fmt --check` | 同上 | 同上 |
+| #358 | `4fc0634` SR-059 | `cargo fmt --check` | 同上 | 同上 |
+| #359 | `696e40c` fmt 修复 | `cargo doc --no-deps -D warnings` | 同 ② | ✅ 已修（`9e7296e`） |
+
+① **fmt 红（#356–#358）= 我的责任**：加 SR-060 守卫后只复跑了测试、**漏跑 fmt 门禁** ⇒ `gen_appendix_g.rs:89` 那行超长未折行。已修（只对该文件跑 `rustfmt --edition 2021`，不跑 `cargo fmt -p` 以免动到并行 agent 的文件）⇒ **CI #359 的 fmt 步已通过**（实测：该 run 的失败步骤从 #9 变成了 #11）。
+② **cargo doc 红（#355、#359）= 文档链接指向私有项**：`RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps` 在本机**复现**（exit 101），7 处 —— `wlwl-types/src/matchx.rs:64`（`LitKey::Num` / `NumKey`，SR-012 那批引入）、`wlwl-ast/src/stable.rs:60/65/71/76`（`strip_spans` / `canonical_text` / `hash_canon` / `build_node`，SR-024 那批引入）、`wlwl-std/src/sanitize.rs:123`（`json_key_text`，SR-019 那批引入）⇒ 全部改为**普通代码跨度**（去链接）⇒ 本机复跑 **exit 0**。
+③ **cargo-deny 红（#352–#354）= 依赖漂移**：`serde_json` 两条漏洞公告（`RUSTSEC-2026-0649` 「Deserializing RawValue from Map skips JSON validation」· `RUSTSEC-2026-0650` 「Parsing Value from untrusted input can overflow stack」）。根因 = **`impl/Cargo.lock` 不入库**（审计报告 §3 已登记的「主 workspace 依赖集未冻结」）⇒ 每次 CI 都**重新解析**依赖 ⇒ crates.io 一发新版就被吸进来。补丁版 **`serde_json 1.0.157` 于 2026-12-07 03:08 UTC 发布**（公告 0649 明写「fixed in 1.0.157」）⇒ CI 的全新解析会取到它 ⇒ **无需改代码**。⚠ 本机 registry 是 **tsinghua 镜像**，滞后 crates.io 数小时 ⇒ 本机暂时拉不到 1.0.157（`no matching package named serde_json found`）⇒ **本机 cargo-deny 仍红是环境滞后，不是仓库缺陷**；等镜像追上即可复现为绿。
+
+⚠ **治理面的隐患（非缺陷，但该记）**：每次推送远端都提示 `Bypassed rule violations for refs/heads/main: 4 of 4 required status checks are expected` ⇒ **分支保护的必需检查被一直绕过** ⇒ 红门禁**不会拦住推送**。这解释了「连续 8 次全红却仍在推」这件事。是否收紧（禁止绕过 / 要求检查全绿才许推）属仓库治理决策，**不在本轮授权内** ⇒ 登记待办。
+
+⚠ **因此要更正一句此前的话**：本报告 §11.2 写的「push 后 CI 三平台是首个完整全量检查」在本轮**不成立** —— CI 从 #352 起就没绿过，**审计批（P0 3 条 + P1 18 条）从未拿到过一次 CI 全绿读数**。这是本轮最重要的治理发现。
+
 ### 批次一 · 建议本轮修（P0 全部 + 低成本高价值 P1）
 
 | 项 | 工作量 | 说明 |
