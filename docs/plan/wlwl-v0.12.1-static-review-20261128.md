@@ -268,6 +268,9 @@
 - **SR-059**｜扩展成员无载荷时的 `ERR` 载荷是字符串而非字典（std 全域 `{kind, op, reason}` 形状的孤例）—— `registry.rs:282-290`。修：统一为 `ERR([kind: "ExtensionError", …])`。
   - ⛔ **未修（2026-12-06 判定）**：本条被 §11 批次一归入「纯注释/文案」，但它**不是注释项** —— `wlwl-ext/src/registry.rs:301-304` 返回的是 `Value::Err(String)`，改成字典会改**可观察的 `ERR` 载荷形状**（破坏性变更 ⇒ 须按一致性册 §3.2 申报 + 补契约）⇒ **不在「注释收口」授权内，待业主单独裁决**。
 
+- **SR-060**｜【**2026-12-07 新发现**】附录 G 生成器的默认输出路径**依赖 CWD** ⇒ 在别的目录运行会**静默写出散落副本**、而仓根那份**不刷新** —— `wlwl-eval/src/bin/gen_appendix_g.rs:21-22`（默认 `PathBuf::from("../docs/appendix_G.md")`，注释写「假设从 `impl/` 运行」）。**实测证据**：本机直接跑该二进制（工作目录 = 包根 `impl/crates/wlwl-eval`）⇒ 写出 `impl/crates/docs/appendix_G.md`，与仓根 `docs/appendix_G.md` **逐字节相同**（SHA256 一致）⇒ 说明「改注册表 → 重跑生成器 → 跑 lock test」这条流程**只要换个目录运行，就一直在对着过期副本工作**，而 lock test 比的是仓根那份 ⇒ **静默失效**。（注：`cargo test --all-targets` **不会**执行 bin 的 `main` ⇒ 门禁本身不污染工作树；本条的触发面是「手工运行生成器时的工作目录」。）修：默认路径改用 `CARGO_MANIFEST_DIR` 推导的**仓根绝对路径**（或强制显式传参并拒绝相对路径）。
+  - ✅ **已修 2026-12-07**：`default_target()` 改由 `CARGO_MANIFEST_DIR` 上溯三级到仓根（绝对路径）；新增 bin 内守卫 `default_target_is_the_repo_root_appendix_g`（断言**绝对路径** + 文件名 + 父目录名 + **不在 `impl/` 内部**）。负向验证：改回相对路径 ⇒ 该守卫必红。
+
 ---
 
 ## 7 规范符合性总矩阵
