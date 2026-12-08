@@ -556,7 +556,17 @@
 
 **处置**：私有项**不写 intra-doc 链接** ⇒ 改为普通代码跨度，并**就地写明**「为什么不能写成链接」（免得下一个人写回去）。**零行为改动**（只改注释）· 提交 `9c1631d`（已推）。
 
-⚠ **因此要更新 §11.3 的归因表**：当前这一环**不是** `cargo-deny`，而是 `cargo doc`；`cargo-deny` 的「0～1 秒早退」是**更早**那批 run 的现象 ⇒ **那一环仍需业主从 run 页面复制那几行**（或 `gh run view --log-failed`）—— 但**先决条件**已满足：第 11 步现在能过了 ⇒ **第 13 步会第一次真正跑起来** ⇒ 若它红，那时的输出就是可取的那几行。
+**第 13 步（`cargo-deny check`）的实测归因（2026-12-08，链子第一次跑到这儿）**：run #48053901566（head `8b53d67`）三平台同款，**失败步骤耗时 0～1 秒**（macOS `11:53:32→11:53:32` · Ubuntu `11:53:11→11:53:11` · Windows `11:54:42→11:54:43`）⇒ **瞬时失败**。本机**逐项排除**（每条都是实测，不是推测）：
+
+| 可能原因 | 排除方式 | 结果 |
+|---|---|---|
+| 版本不一致 | 本机 `cargo-deny --version` = **0.20.2**；crates.io 上 0.20.x 的最高版就是 0.20.2（最新已到 0.22.3，但 CI 的 `^0.20` 取不到它） | **排除** |
+| 配置解析失败 | 本机同一份 `impl/deny.toml`（cargo-deny 0.20.2） | **排除** |
+| 公告命中 | 本机用**今天拉下来的最新公告库**（`advisory-dbs/advisory-db-3157b0e258782691` @ `35cac1c5` · **2026-12-08 12:47**）跑 ⇒ `advisories ok` | **排除** |
+| 锁文件陈旧 / `--locked` 冲突 | 本机按 CI 原序列：`cargo generate-lockfile`（**crates.io 直连**，新解析出 reqwest 0.12.28 / thiserror 1.0.69 / toml 0.8.23 / getrandom 0.3.4）→ `cargo deny --locked --all-features check` ⇒ **exit 0**（`advisories ok, bans ok, licenses ok, sources ok`） | **排除** |
+| 公告库克隆失败（**当前的首要假设**） | cargo-deny 0.20 用 `gix` 取公告库（**不 spawn git**）⇒ 网络/DNS/TLS 一失败就是**瞬时**报错，与 0～1 秒的读数吻合；⚠ **未拿到日志 ⇒ 仍是假设** | 待证 |
+
+⚠ **仍然只差那几行**：日志端点（`/actions/jobs/{id}/logs`）要鉴权、check-run 的 `output`/`annotations` 都是空 ⇒ **需要业主从 run 页面复制 `cargo-deny check` 那一步的输出**（现在这一步**真的会跑**，输出很可能只有 1~3 行）。⚠ 若确认是公告库取不到 ⇒ 修法方向是**在 CI 里缓存/固定公告库**（`Swatinem/rust-cache` 缓存 `$CARGO_HOME/advisory-dbs`，或 `[advisories] db-urls` 指镜像），**但不在拿到日志前动手**（不猜着改 CI）。
 
 ### 11.4 批次三剩余 5 项 · 立项材料（2026-12-07 起草）
 
