@@ -212,9 +212,12 @@ fn kill_group(pgid: i32) {
 /// ⚠ 路径取 `%SystemRoot%\System32\taskkill.exe` —— `SystemRoot` 是
 ///   Windows 的**系统级**环境变量(会话管理器设的),不是用户能随手改的。
 ///
-/// ⚠ **取不到 `SystemRoot` 时不猜**:返回 `None` ⇒ [`kill_tree`] 跳过
+/// ⚠ **取不到 `SystemRoot` 时不猜**:返回 `None` ⇒ `kill_tree` 跳过
 ///   `taskkill`,只走 `child.kill()`(直接子进程)。宁可少杀一层树,也不能
 ///   去跑一个**来历不明**的同名文件。
+///   ⚠ `kill_tree` 是**私有**函数 ⇒ 这里**不能**写成 intra-doc 链接
+///   （`rustdoc::private_intra_doc_links` 在 `-D warnings` 下报错 ⇒ CI 的
+///   `cargo doc` 门禁会红）。
 ///
 /// 只给测试与基准读(同 `wlwl_std::regex::cache_stats` 的体例)。
 pub fn taskkill_program() -> Option<std::path::PathBuf> {
@@ -231,8 +234,9 @@ pub fn taskkill_program() -> Option<std::path::PathBuf> {
 /// ⚠ `get_program()` 读回来的就是**交给操作系统**的那个程序路径 ⇒ 契约表
 ///   断言它 ⇒ 「有人把裸 `"taskkill"` 塞回来」这条退化**必红**。
 ///
-/// ⚠ 取不到 `SystemRoot` ⇒ `None` ⇒ [`kill_tree`] 跳过 `taskkill`,只走
+/// ⚠ 取不到 `SystemRoot` ⇒ `None` ⇒ `kill_tree` 跳过 `taskkill`,只走
 ///   `child.kill()`(直接子进程)—— 那道底线**无条件**执行。
+///   ⚠ `kill_tree` 是**私有**函数 ⇒ 同上,**不能**写成 intra-doc 链接。
 ///
 /// 只给测试与基准读。
 pub fn taskkill_command(pid: u32) -> Option<Command> {
