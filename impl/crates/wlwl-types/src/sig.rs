@@ -188,8 +188,33 @@ fn parse_entry(line: &str, file: &str, line_no: u32) -> Result<SigEntry, WlwlErr
             format!("expected `EXPORT <name> (: <type>)?`, found `{line}`"),
         )
     })?;
+    // [SR-048] `EXPORT` 之后必须有**分隔空白**。
+    //
+    // ⚠ 此前 `strip_prefix("EXPORT")` **不要求边界** ⇒ `EXPORTFOO` 被读成
+    //   「导出 `FOO`」—— **拼写错误被静默改写**。签名是契约:契约里的名字
+    //   拼错必须**响亮**地失败,而不是换一个名字继续(那会让消费方拿到
+    //   一份与实现对不上的契约)。
+    if rest.is_empty() {
+        return Err(sig_syntax_error(
+            file,
+            line_no,
+            format!("expected an export name after `EXPORT`, found `{line}`"),
+        ));
+    }
+    if !rest.starts_with(|c: char| c.is_whitespace()) {
+        return Err(sig_syntax_error(
+            file,
+            line_no,
+            format!("expected whitespace after `EXPORT`, found `{line}`"),
+        ));
+    }
     let rest = rest.trim_start();
-    // 名字:标识符 / 关键字,后面跟 `(` / `:` / 空白 / 行尾。
+    // 名字:**标识符**(语言核心册 §1.3 的 `identifier` 文法)——
+    // 首字符是字母或 `_`,其后是字母 / 数字 / `_`。
+    //
+    // ⚠ 此前只按「字母数字 + `_`」扫 ⇒ **首字符可以是数字** ⇒
+    //   `EXPORT 1FOO` 被读成名字 `1FOO`(那不是标识符,是数字字面量)
+    //   ⇒ 同样掩盖拼写错误。
     let name_end = rest
         .find(|c: char| !(c.is_alphanumeric() || c == '_'))
         .unwrap_or(rest.len());
@@ -199,6 +224,18 @@ fn parse_entry(line: &str, file: &str, line_no: u32) -> Result<SigEntry, WlwlErr
             file,
             line_no,
             format!("expected an export name after `EXPORT`, found `{line}`"),
+        ));
+    }
+    // 首字符必须是字母或 `_`(§1.3:`identifier = ( letter | "_" ) { … }`)。
+    if !name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || c == '_')
+    {
+        return Err(sig_syntax_error(
+            file,
+            line_no,
+            format!("`{name}` is not a valid export name (an export name must be an identifier)"),
         ));
     }
     let tail = rest[name_end..].trim_start();

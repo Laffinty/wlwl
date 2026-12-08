@@ -178,7 +178,21 @@ pub(crate) fn build(
                 )));
             };
             let qualified = format!("{}:{}", path, name);
-            members.insert(
+            // ⚠ [SR-055] **重名成员 ⇒ 契约错误**。
+            //
+            // 此前这里是 `members.insert(...)` **不看返回值** ⇒ `HashMap`
+            // 悄悄把前一个**同名**成员顶掉 ⇒ 扩展里那个成员**永远调不到**,
+            // 而宿主**一声不吭**(扩展作者拿到的是「加载成功」)。
+            //
+            // ⚠ **行为不对等**:同一个扩展里声明了两次同一个**命名空间**
+            //   **本来就报错**(`ExtLoadError::NamespaceDuplicate`,见上
+            //   面 `:142-144`)⇒ 同一个扩展里声明了两次同一个**成员**却
+            //   **静默覆盖** ⇒ 一处报错、一处沉默 ⇒ 这里补成同样报错。
+            //
+            // ⚠ **零新增诊断码**:宿主侧加载失败走 `ExtLoadError`(调用方打
+            //   stderr 一行 + 非零退出码),**不是**语言诊断 ⇒ 用**既有**的
+            //   `Contract` 变体(ABI 数据自相矛盾),不新增任何 E/W 码。
+            let previous = members.insert(
                 name.clone(),
                 ExtMember {
                     name: name.clone(),
@@ -194,6 +208,12 @@ pub(crate) fn build(
                     ),
                 },
             );
+            if previous.is_some() {
+                return Err(ExtLoadError::Contract(format!(
+                    "namespace '{}' declares the member '{}' more than once",
+                    path, name
+                )));
+            }
         }
         registry
             .insert_namespace(ExtNamespace {

@@ -1932,10 +1932,20 @@ fn builtin_int(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
         Value::Integer(i) => Ok(Outcome::normal(Value::Integer(*i))),
         Value::Float(f) => {
             // Rust's `as i64` on f64 truncates toward zero (matches
-            // spec §9.5 row 7). Out-of-range (|f| > i64::MAX, or NaN,
-            // or +Inf / -Inf) produces `i64::MIN` from a wrapping cast
-            // — we detect that and report E0035 instead.
-            if !f.is_finite() || *f > (i64::MAX as f64) || *f < (i64::MIN as f64) {
+            // spec §9.5 row 7). Out-of-range (NaN, or ±Inf) must be
+            // rejected outright.
+            //
+            // ⚠ [SR-030 · 2026-12-08] 两处口径修正:
+            //   ① **Rust 的 `as` 是饱和转换,不是回绕** —— `2^63 as i64` 得
+            //      `i64::MAX`(不是 `i64::MIN`);旧注释说的「wrapping cast」
+            //      **早已过时**。
+            //   ② **上界必须是 `>=`**:`i64::MAX as f64` 精确等于 **2^63**
+            //      (f64 装不下 `i64::MAX` 本身),所以 `2^63` 这个值**恰好
+            //      等于**上界 ⇒ 旧的 `>` 判它「在范围内」⇒ 静默饱和成
+            //      `i64::MAX` ⇒ **静默丢精度**。⇒ 改成 `>=` ⇒ `2^63` 报 E0035。
+            //      下界**不动**:`i64::MIN as f64` 精确等于 `-2^63`,而 `-2^63`
+            //      **是合法的 i64** ⇒ 必须用 `<` 才不会误拒它。
+            if !f.is_finite() || *f >= (i64::MAX as f64) || *f < (i64::MIN as f64) {
                 return Err(builtin_error(
                     ErrorCode::E0035,
                     "INT",
@@ -4254,7 +4264,17 @@ fn builtin_class(ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
                     // are responsible for their own invariants).
                     init = Some(value.clone());
                 }
-                members.push((Value::String(key), value));
+                // ⚠ [SR-045 · 2026-12-08] **同名成员折叠**（后者覆盖前者）：
+                //   依据 §3.2 的重绑定语义 + §13.2「重复 `init` 由后者覆盖」。
+                //   此前**每条**成员都 push 进 `members` ⇒ 同名成员**两份都在**
+                //   ⇒ `CALL_METHOD` / `GET_PROP` 的线性 `find` 命中的是**前者**，
+                //   而 `NEW` 用的是 `init` 变量（**后者**）⇒ 同一条目在两条路径
+                //   生效的是**不同成员**。⇒ 折叠：已有同名 ⇒ 原地覆盖。
+                let key_value = Value::String(key);
+                match members.iter_mut().find(|(k, _)| *k == key_value) {
+                    Some(slot) => slot.1 = value,
+                    None => members.push((key_value, value)),
+                }
             }
             other => {
                 return Err(type_error(

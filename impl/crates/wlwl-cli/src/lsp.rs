@@ -53,7 +53,18 @@ pub struct Server {
     docs: HashMap<String, Doc>,
     /// 根作用域符号表:`名字 -> (行, 列)`。定位用,不含类型。
     symbols: HashMap<String, Vec<(u32, u32)>>,
+    /// 收到过 `shutdown` **请求**了吗?
+    ///
+    /// ⚠ [SR-057] 它与 `exit_requested` **必须分开**:LSP 规范的退出码判据是
+    ///   「`exit` 之前有没有收到过 `shutdown`」—— 两者合成一个标志就答不了
+    ///   「未 `shutdown` 就 `exit`」这一问(那正是 SR-057 的缺陷)。
     shutdown_requested: bool,
+    /// 收到过 `exit` **通知**了吗?
+    ///
+    /// ⚠ [SR-057] 此前 `exit` 与 `shutdown` 共用 `shutdown_requested` ⇒
+    ///   「没收到过 `shutdown`」这件事**根本没法表达** ⇒ `exit` 只能走
+    ///   「成功退出」那一条路。
+    exit_requested: bool,
 }
 
 impl Default for Server {
@@ -68,10 +79,15 @@ impl Server {
             docs: HashMap::new(),
             symbols: HashMap::new(),
             shutdown_requested: false,
+            exit_requested: false,
         }
     }
 
     /// stdio 主循环。`initialize` 之后的 `exit` 结束。
+    ///
+    /// ⚠ [SR-057] **退出码按 LSP 规范取**:`exit` 之前收到过 `shutdown`
+    ///   ⇒ `0`;否则 ⇒ `1`(见 [`Server::run`] 里那段注释与
+    ///   `impl/crates/wlwl-cli/tests/sr057_lsp_exit_contract.rs`)。
     pub fn run() -> ExitCode {
         let stdin = std::io::stdin();
         let mut reader = stdin.lock();
@@ -86,6 +102,25 @@ impl Server {
                             // 管道断了(客户端退出)—— 不是错误,静默收工。
                             return ExitCode::SUCCESS;
                         }
+                    }
+                    // ⚠ [SR-057] `exit` 的退出码按 **LSP 规范**取:
+                    //   「先收到过 `shutdown` ⇒ 成功(0);否则 ⇒ 错误(1)」
+                    //   (LSP 3.17 · Exit Notification)。
+                    //   ⚠ 此前 `exit` 与 `shutdown` 共用一个标志 ⇒ 「没收到过
+                    //   `shutdown`」**没法表达** ⇒ 未 `shutdown` 的 `exit`
+                    //   也返回成功码(那正是 SR-057 的缺陷)。
+                    //   ⚠ **§11.4 的口径**:退出码 `1` = 「程序不对」——
+                    //   客户端**没按 LSP 的生命周期走**(没 `shutdown` 就
+                    //   `exit`)⇒ 那是**客户端**的程序不对,不是 wlwl 自己
+                    //   解析失败(那是 `3`)。§11.4 的判据是「诊断码」,此处
+                    //   没有语言诊断 ⇒ 归 `1`(与「命令行用法错误」的 `2`
+                    //   区分开:那一条讲的是 wlwl 自己的命令行)。
+                    if server.exit_requested {
+                        return if server.shutdown_requested {
+                            ExitCode::SUCCESS
+                        } else {
+                            ExitCode::from(1)
+                        };
                     }
                     if server.shutdown_requested {
                         return ExitCode::SUCCESS;
@@ -150,7 +185,11 @@ impl Server {
                 response(id, Value::Null)
             }
             "exit" => {
-                self.shutdown_requested = true;
+                // ⚠ [SR-057] `exit` **不**置 `shutdown_requested` ——
+                //   它是「客户端要求进程退出」,与「客户端已经走过
+                //   `shutdown`」是**两件事**;合成一个标志就答不了
+                //   「未 `shutdown` 就 `exit`」这一问。
+                self.exit_requested = true;
                 Vec::new()
             }
             "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didSave" => {

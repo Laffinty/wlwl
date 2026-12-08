@@ -1269,13 +1269,39 @@ impl<'a> ConcurrencyAnalyzer<'a> {
             }
             Expr::Import { path, names, .. } => {
                 // ⚠ 只有 `wlwl:std*` 的导入会带进宿主挂起点成员。
+                //
+                // [SR-047] **空名单不绑定任何名字** —— 与运行期同口径
+                // (`Evaluator::eval_import` 只绑 `names` 里那几条;空名单
+                // ⇒ 一条都不绑 ⇒ 被引用的名字在运行期是 `E0020` 未定义)。
+                //
+                // 规范依据:语言核心册 §9.2「`IMPORT(path, ["a", "b"])` 将模块
+                // `path` 的导出名 `a`、`b` 绑定到当前作用域」+ 附录 A.2 的
+                // `name_array = "[" [ NameItem { "," NameItem } ] "]"` ——
+                // **空数组就是空数组**,规范里**没有**「整模块导入」这条形态。
+                //
+                // ⚠ 此前这里把空名单读成「整模块导入」⇒ 静态层把**五个**
+                //   宿主挂起点成员全按「本地名 = 成员名」收下 ⇒ 静态层与运行期
+                //   对**同一个坏程序**给出不同的诊断（静态层报 E0014 形状的
+                //   并发契约诊断,运行期报 `E0020` 未定义名字)⇒ **误导修法**:
+                //   用户会去修并发,而不是修那个没绑定的名字。
+                //
+                // ⚠ **实测（SR-047 负向验证时的读数）**：这条分支**不只是**
+                //   「多认了五个名字」—— 它还会**覆盖**已有导入建立的
+                //   「本地名 → 成员名」映射（`std_imports` 是同一张表）⇒
+                //   一条**改名**导入（`["SLEEP_ASYNC": "TCP_RECV"]`）会被后面的
+                //   空名单导入改写成 `TCP_RECV → TCP_RECV` ⇒ 规则 ① 报出来的
+                //   成员名**变成另一个**。这条已修（契约用例
+                //   `tests/sr047_048_types_contract.rs` 的
+                //   `an_empty_name_list_import_does_not_rewrite_an_existing_binding`）。
+                //
+                // ⚠ **已收口（裁决）**：静态层对「**没导入**就调用宿主挂起点成员」的
+                //   坏程序**不再**报规则 ① —— 那条诊断原先来自
+                //   [`ConcurrencyAnalyzer::host_suspend_member`] 里的
+                //   `unwrap_or(name)` **兜底**（按**拼写**认成员,不看有没有
+                //   导入）⇒ 该兜底已按 §10.1 收紧为「**必须真的导入过**」
+                //   （见该函数的文档）⇒ 那个「误导修法」的报法**已消**:
+                //   这类程序由运行期报 `E0020`（未定义名字）——那才是它真正的错。
                 if path.starts_with("wlwl:std") {
-                    if names.is_empty() {
-                        // 整模块导入 ⇒ 名单里的成员全部按「本地名 = 成员名」收下。
-                        for m in HOST_SUSPEND_MEMBERS {
-                            self.std_imports.insert(m.to_string(), m.to_string());
-                        }
-                    }
                     for n in names {
                         self.std_imports
                             .insert(n.local_name().to_string(), n.name.clone());
@@ -1678,15 +1704,28 @@ impl<'a> ConcurrencyAnalyzer<'a> {
     /// 这个调用是不是**宿主挂起点成员**?返回它的**成员名**。
     ///
     /// ⚠ 用户自己绑定了同名 ⇒ 它是用户闭包,不是标准库成员 ⇒ 不是。
+    ///
+    /// [SR-047 / 裁决] **必须真的从 `wlwl:std*` 导入过**才认这个成员。
+    ///
+    /// 规范依据:语言核心册 **§10.1**「命名空间成员…的名字**必须**经 `IMPORT`
+    /// 导入」+ 附录 A.2(`name_array` 可空,但规范里**没有**「整模块导入」这条
+    /// 形态)⇒ 静态层与运行期同口径:**没导入过**的名字在运行期是 `E0020`
+    /// (未定义名字)⇒ 静态层**不得**再给它一条并发契约诊断 —— 那会把用户
+    /// 引去修并发,而它真正的错是「没导入」。
+    ///
+    /// ⚠ 此前这里是 `unwrap_or(name)` **兜底**:按**调用点的拼写**认成员,
+    ///   不看有没有导入过 ⇒ 对**本就非法**的程序给出一条误导性诊断
+    ///   (运行期报 `E0020`,静态层报并发契约诊断 ⇒ 两种修法摆在一起)。
+    ///
+    /// ⚠ **判据的口径没变**:成员**是不是**宿主挂起点成员,仍由
+    ///   [`HOST_SUSPEND_MEMBERS`] 判;本函数只多问一句「**它被导入过吗**」。
     fn host_suspend_member(&self, name: &str) -> Option<&'static str> {
         if self.user_bindings.contains(name) {
             return None;
         }
-        let member = self
-            .std_imports
-            .get(name)
-            .map(|s| s.as_str())
-            .unwrap_or(name);
+        // ⚠ `std_imports` 只收 `wlwl:std*` 的导入(见 `collect_defs` 的
+        //   `Expr::Import` 分支)⇒ 「查得到」就等于「真的导入过」。
+        let member = self.std_imports.get(name).map(|s| s.as_str())?;
         HOST_SUSPEND_MEMBERS.iter().copied().find(|m| *m == member)
     }
 

@@ -58,6 +58,7 @@
 //! 路径,leftmost-first 的裁决键随之不再是良定义的。所以是**不能实现**,
 //! 不只是「以后再加」。
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -1662,10 +1663,60 @@ impl<'a> Vm<'a> {
     }
 }
 
+/// 正则热路径的**确定性工作量计数**([SR-054])。
+///
+/// ⚠ 计量点收在**结构内部**:计数就在**唯一**那个物化点上加 ⇒ 「物化了几次」
+///   是实现事实,不是从外面猜的(语言核心册 §18.5.2 的三条硬要求:不用墙钟
+///   比值 / 计量点收在被测结构内部 / 带下界断言)。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RegexWorkCounters {
+    /// 主串 → `Vec<char>` 的**物化次数**。
+    ///
+    /// ⚠ [SR-054] 修复前 `RE_SEARCH` / `RE_FIND_ALL` / `RE_REPLACE` /
+    ///   `RE_SPLIT` 各**物化两次**(成员层一次 + `find` / `find_all` 内部一次)
+    ///   ⇒ 修复后**一次**。
+    pub subject_materializations: u64,
+}
+
+thread_local! {
+    /// **当前线程**的正则工作量计数(同 `wlwl_value::value_work_counters`
+    /// 的体例:进程级计数会被并行跑的其它测试污染 ⇒ 计数必须**按线程**)。
+    static REGEX_WORK: Cell<RegexWorkCounters> = const {
+        Cell::new(RegexWorkCounters {
+            subject_materializations: 0,
+        })
+    };
+}
+
+/// 读**当前线程**的正则工作量计数。**只给测试与基准读**。
+pub fn regex_work_counters() -> RegexWorkCounters {
+    REGEX_WORK.with(|c| c.get())
+}
+
+/// 清零**当前线程**的正则工作量计数。**只给测试与基准读**。
+pub fn reset_regex_work_counters() {
+    REGEX_WORK.with(|c| c.set(RegexWorkCounters::default()));
+}
+
+/// 主串 → `Vec<char>` 的**唯一**物化点([SR-054])。
+///
+/// ⚠ [SR-054] 修复前有**两个**物化点(成员层一次 + `find` / `find_all` 内部
+///   一次)⇒ 同一个主串被收了两遍。现在**只有这一个**。
+fn materialize_subject(text: &str) -> Vec<char> {
+    REGEX_WORK.with(|c| {
+        let mut w = c.get();
+        w.subject_materializations += 1;
+        c.set(w);
+    });
+    text.chars().collect()
+}
+
 /// leftmost-first 搜索的**第一个**匹配(整串匹配用 `anchored = true`)。
-pub fn find(prog: &Program, text: &str, anchored: bool) -> Option<Captures> {
-    let input: Vec<char> = text.chars().collect();
-    let mut vm = Vm::new(prog, &input);
+///
+/// ⚠ [SR-054] 收 `&[char]`(主串**由调用方物化一次**)—— 此前本函数内部那次
+///   `text.chars().collect()` 与调用方那次**重了两遍**。
+pub fn find(prog: &Program, input: &[char], anchored: bool) -> Option<Captures> {
+    let mut vm = Vm::new(prog, input);
     vm.run(anchored)
 }
 
@@ -1676,9 +1727,10 @@ pub fn find(prog: &Program, text: &str, anchored: bool) -> Option<Captures> {
 /// 非空匹配取 `end`、空匹配取 `end + 1` ⇒ **紧贴前一个匹配的空匹配
 /// 自然被排除**(它的 `start` 落在门槛之前),而其余空匹配照常上报。
 /// 「推进一个码点」由 VM 继续扫输入天然完成。
-pub fn find_all(prog: &Program, text: &str) -> Vec<Captures> {
-    let input: Vec<char> = text.chars().collect();
-    let mut vm = Vm::new(prog, &input);
+///
+/// ⚠ [SR-054] 收 `&[char]`(同 [`find`]:主串只物化一次)。
+pub fn find_all(prog: &Program, input: &[char]) -> Vec<Captures> {
+    let mut vm = Vm::new(prog, input);
     vm.keep_all(); // 这一条要非重叠的一串 ⇒ 必须攒候选(按左端去重之后)
     vm.scan(false);
     vm.select_all()
@@ -2136,7 +2188,9 @@ pub fn re_test(host: &mut dyn StdHost, args: Vec<Value>) -> wlwl_error::WlwlResu
     }
     let prog = program_full_of(host, NAME, &args[0])?;
     let text = str_arg(host, NAME, "subject", &args, 1)?;
-    let hit = find(&prog, text, true).is_some();
+    // ⚠ [SR-054] 主串**只物化一次**(计数见 `regex_work_counters`)。
+    let input = materialize_subject(text);
+    let hit = find(&prog, &input, true).is_some();
     Ok(Outcome::normal(Value::Boolean(hit)))
 }
 
@@ -2169,8 +2223,10 @@ pub fn re_search(host: &mut dyn StdHost, args: Vec<Value>) -> wlwl_error::WlwlRe
     }
     let prog = program_of(host, NAME, &args[0])?;
     let text = str_arg(host, NAME, "subject", &args, 1)?;
-    let input: Vec<char> = text.chars().collect();
-    let out = match find(&prog, text, false) {
+    // ⚠ [SR-054] 主串**只物化一次** —— 此前这里物化一次、`find` 内部又物化
+    //   一次(同一个主串收了两遍)。计数见 `regex_work_counters`。
+    let input = materialize_subject(text);
+    let out = match find(&prog, &input, false) {
         Some(caps) => match_dict(&input, &caps, prog.group_count()),
         None => Value::Null,
     };
@@ -2188,8 +2244,9 @@ pub fn re_find_all(host: &mut dyn StdHost, args: Vec<Value>) -> wlwl_error::Wlwl
     }
     let prog = program_of(host, NAME, &args[0])?;
     let text = str_arg(host, NAME, "subject", &args, 1)?;
-    let input: Vec<char> = text.chars().collect();
-    let items = find_all(&prog, text)
+    // ⚠ [SR-054] 主串**只物化一次**(计数见 `regex_work_counters`)。
+    let input = materialize_subject(text);
+    let items = find_all(&prog, &input)
         .into_iter()
         .map(|caps| match_dict(&input, &caps, prog.group_count()))
         .collect();
@@ -2218,10 +2275,11 @@ pub fn re_replace(host: &mut dyn StdHost, args: Vec<Value>) -> wlwl_error::WlwlR
             ),
         ));
     }
-    let input: Vec<char> = text.chars().collect();
+    // ⚠ [SR-054] 主串**只物化一次**(计数见 `regex_work_counters`)。
+    let input = materialize_subject(text);
     let mut out = String::new();
     let mut cursor = 0usize;
-    for caps in find_all(&prog, text) {
+    for caps in find_all(&prog, &input) {
         let (lo, hi) = (caps.start(), caps.end());
         out.push_str(&slice(&input, cursor, lo));
         out.push_str(
@@ -2326,10 +2384,11 @@ pub fn re_split(host: &mut dyn StdHost, args: Vec<Value>) -> wlwl_error::WlwlRes
     }
     let prog = program_of(host, NAME, &args[0])?;
     let text = str_arg(host, NAME, "subject", &args, 1)?;
-    let input: Vec<char> = text.chars().collect();
+    // ⚠ [SR-054] 主串**只物化一次**(计数见 `regex_work_counters`)。
+    let input = materialize_subject(text);
     let mut out = Vec::new();
     let mut cursor = 0usize;
-    for caps in find_all(&prog, text) {
+    for caps in find_all(&prog, &input) {
         let (lo, hi) = (caps.start(), caps.end());
         if hi == lo {
             continue; // 空匹配不做切分点
@@ -2370,8 +2429,9 @@ mod tests {
     /// 第二个实现交叉核对,不是自己抄自己。
     fn search(pat: &str, s: &str) -> Option<(String, usize, usize)> {
         let p = compile(pat).expect("compiles");
-        let caps = find(&p, s, false)?;
+        // ⚠ [SR-054] 主串**物化一次**,再交给 `find`。
         let input: Vec<char> = s.chars().collect();
+        let caps = find(&p, &input, false)?;
         Some((
             slice(&input, caps.start(), caps.end()),
             caps.start(),
@@ -2381,7 +2441,9 @@ mod tests {
 
     fn full(pat: &str, s: &str) -> bool {
         let p = compile_full(pat).expect("compiles");
-        find(&p, s, true).is_some()
+        // ⚠ [SR-054] 主串**物化一次**,再交给 `find`。
+        let input: Vec<char> = s.chars().collect();
+        find(&p, &input, true).is_some()
     }
 
     #[test]
@@ -2443,14 +2505,15 @@ mod tests {
     fn captures() {
         let p = compile("(a)(b)?").expect("compiles");
         let input: Vec<char> = "ac".chars().collect();
-        let caps = find(&p, "ac", false).expect("matches");
+        let caps = find(&p, &input, false).expect("matches");
         assert_eq!((caps.start(), caps.end()), (0, 1));
         assert_eq!(caps.group(1), Some((0, 1)));
         assert_eq!(caps.group(2), None, "an unmatched group is None, not empty");
         assert_eq!(slice(&input, 0, 1), "a");
 
         let p = compile("((a)(b))").expect("compiles");
-        let caps = find(&p, "ab", false).expect("matches");
+        let input: Vec<char> = "ab".chars().collect();
+        let caps = find(&p, &input, false).expect("matches");
         assert_eq!(caps.group(1), Some((0, 2)));
         assert_eq!(caps.group(2), Some((0, 1)));
         assert_eq!(caps.group(3), Some((1, 2)));
@@ -2460,23 +2523,21 @@ mod tests {
     #[test]
     fn find_all_and_the_empty_match_rule() {
         let p = compile("a*").expect("compiles");
-        let all = find_all(&p, "bab");
+        let input: Vec<char> = "bab".chars().collect();
+        let all = find_all(&p, &input);
         let spans: Vec<(usize, usize)> = all.iter().map(|c| (c.start(), c.end())).collect();
         // RE2/Go 规则:紧贴前一个匹配的空匹配**跳过**(§3.7.2-2)。
         // Python 的 finditer 在这里**不同**(它会报 (2,2)),所以这条不是抄 Python。
         assert_eq!(spans, vec![(0, 0), (1, 2), (3, 3)]);
 
         let p = compile("[0-9]+").expect("compiles");
-        let all = find_all(&p, "ab12cd345");
+        let input: Vec<char> = "ab12cd345".chars().collect();
+        let all = find_all(&p, &input);
         let texts: Vec<String> = all
             .iter()
-            .map(|c| slice(&c_text("ab12cd345"), c.start(), c.end()))
+            .map(|c| slice(&input, c.start(), c.end()))
             .collect();
         assert_eq!(texts, vec!["12", "345"]);
-    }
-
-    fn c_text(s: &str) -> Vec<char> {
-        s.chars().collect()
     }
 
     // ── 性能守卫(埋点在 `Vm` 上,见 `Probe`)────────────────────────────
@@ -2806,7 +2867,8 @@ mod tests {
         // 10 000 个 a 上**不匹配且立刻返回**。
         let p = compile("(a*)*b").expect("compiles");
         let text = "a".repeat(10_000);
-        let caps = find(&p, &text, false);
+        let input: Vec<char> = text.chars().collect();
+        let caps = find(&p, &input, false);
         assert!(caps.is_none(), "a*)*b cannot match a run of a's");
         // 指令数与输入长度**无关** —— 这是「线性」的可核对形状。
         assert!(
@@ -2829,7 +2891,8 @@ mod tests {
         // 真的拒了,而不是「能编译但慢」—— 用一个真的指数爆炸模式对比。
         let text = "a".repeat(30);
         let p = compile("(a*)*b").expect("compiles");
-        assert!(find(&p, &text, false).is_none());
+        let input: Vec<char> = text.chars().collect();
+        assert!(find(&p, &input, false).is_none());
     }
 
     #[test]
@@ -2881,8 +2944,9 @@ mod tests {
             "the full-match variant must be cached too"
         );
         // 两种语义都还得能用(缓存不是「只缓存了其中一半」)。
-        assert!(find(&first.search, "unit-cache-probe7q", false).is_some());
-        assert!(find(&first.full, "unit-cache-probe7q", true).is_some());
+        let probe: Vec<char> = "unit-cache-probe7q".chars().collect();
+        assert!(find(&first.search, &probe, false).is_some());
+        assert!(find(&first.full, &probe, true).is_some());
         assert_eq!(first.search.group_count(), 0);
     }
 
