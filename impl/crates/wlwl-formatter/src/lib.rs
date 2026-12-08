@@ -35,6 +35,7 @@
 //! comments, so a canonical rebuild drops them. `wlwl fmt` therefore
 //! prints to stdout and never writes files in place.
 
+use wlwl_ast::source::{literal_to_source, quote_string};
 use wlwl_ast::{Expr, FunParam, Literal, Pattern, StrPart, TypeAnnotation, TypeExpr};
 
 /// Maximum line length (§16.3 rule 2).
@@ -336,7 +337,11 @@ fn render_inline_impl(e: &Expr, slot: Slot) -> Option<String> {
             }
         }
         Expr::Import { path, names, .. } => {
-            format!("IMPORT({}, [{}])", quote(path), render_names_inline(names))
+            format!(
+                "IMPORT({}, [{}])",
+                quote_string(path),
+                render_names_inline(names)
+            )
         }
         Expr::Export { names, .. } => format!("EXPORT([{}])", render_names_inline(names)),
         // v0.10 Step 6: SEALED renders in the same prefix-call form the
@@ -391,8 +396,8 @@ fn render_names_inline(names: &[wlwl_ast::ImportName]) -> String {
     let mut parts = Vec::new();
     for n in names {
         match &n.alias {
-            Some(a) => parts.push(format!("{}: {}", quote(&n.name), quote(a))),
-            None => parts.push(quote(&n.name)),
+            Some(a) => parts.push(format!("{}: {}", quote_string(&n.name), quote_string(a))),
+            None => parts.push(quote_string(&n.name)),
         }
     }
     parts.join(", ")
@@ -437,16 +442,14 @@ fn render_pattern_inline(p: &Pattern) -> String {
 
 fn render_literal(lit: &Literal) -> String {
     match lit {
-        Literal::Integer(n) => n.to_string(),
-        Literal::Float(f) => render_float(*f),
-        Literal::String(s) => quote(s),
-        Literal::Boolean(true) => "TRUE".to_string(),
-        Literal::Boolean(false) => "FALSE".to_string(),
-        Literal::Null => "NULL".to_string(),
         // v0.6 §1.8: interpolated string. Text segments are emitted
         // verbatim (the outer quotes wrap the whole string); only
         // `escape` semantics are needed (handled by `escape_str_text`
         // which writes the right backslash sequences).
+        //
+        // ⚠ **插值字符串的源码形态由本模块自己渲染**：`${…}` 里是完整
+        // 表达式，要把它渲染成源码需要一整套表达式打印器 ⇒
+        // `wlwl_ast::source` 给不出（那里返回 `None`）。
         Literal::Interpolated(parts) => {
             let mut out = String::with_capacity(parts.len() * 8);
             out.push('"');
@@ -475,6 +478,14 @@ fn render_literal(lit: &Literal) -> String {
             out.push('"');
             out
         }
+        // [SR-028 / SR-023] 其余字面量的源码形态**只有一份**
+        // （`wlwl_ast::source`）—— `wlwl-ast` 是叶子 crate，格式化器依赖
+        // 它（反过来会成环）⇒ 两侧共用一份实现。
+        //
+        // ⚠ 唯一的 `None` 是 `NaN`：**词法层产不出 `NaN`** ⇒ 走到
+        // `expect` 就说明内部不变量被破坏（程序化构造的 AST 才会到得了）。
+        other => literal_to_source(other)
+            .expect("a NaN float has no source form; the lexer never produces one"),
     }
 }
 
@@ -498,48 +509,6 @@ fn escape_str_text(s: &str) -> String {
             other => out.push(other),
         }
     }
-    out
-}
-
-/// Floats must re-parse as floats: `1.0` must never render as `1`
-/// (the lexer would read it back as an INTEGER). Rust's `{}` already
-/// round-trips the significand; we only need to guarantee a `.` or
-/// exponent is present.
-fn render_float(f: f64) -> String {
-    let s = format!("{}", f);
-    if s.contains('.') || s.contains('e') || s.contains('E') {
-        s
-    } else {
-        format!("{}.0", s)
-    }
-}
-
-/// Escape a string for a `"`-bounded literal (§16.3 rule 5). The
-/// escape set matches the lexer exactly (`\n \t \r \\ \" \0`,
-/// see `wlwl-lexer::read_string`), so quoting is an exact inverse
-/// of lexing and non-ASCII passes through unescaped.
-fn quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            // §1.8 lists `\$` in the escape set: it is how a **literal**
-            // `$` is written. Without this escape the formatter would
-            // turn the value `a${b}` into the source `"a${b}"` — which
-            // re-parses as an *interpolation* of `b` ⇒ the program's
-            // meaning changes (and `\$` even turns into a runtime
-            // `E0020` for an undefined name).
-            '$' => out.push_str("\\$"),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            '\0' => out.push_str("\\0"),
-            other => out.push(other),
-        }
-    }
-    out.push('"');
     out
 }
 

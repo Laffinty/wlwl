@@ -2101,17 +2101,64 @@ fn builtin_ends_with(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcom
     }
 }
 
+/// [SR-031] 单次字符串构造（`REPEAT` / `PAD_START` / `PAD_END`）的**结果长度
+/// 上限**（字节）。
+///
+/// ⚠ **口径直接复用，不另立第三个数字**（D13-021 的做法）：与
+/// `std.compress` 的 `MAX_DECOMPRESSED`（`std.fs` 称之为「语言值里一个字节
+/// 数组能有多大」的**唯一**口径）**同值同源** —— `std.fs` 的
+/// `MAX_WRITE_BYTES` 就是这么写的。
+///
+/// ⚠ **规范侧没有对应条款**：语言核心册 §10.5 的 `REPEAT` / `PAD_*` 只有
+/// 签名、**没有失败列** ⇒ 这个上限是**实现自定**的护栏（同
+/// `MAX_CALL_DEPTH` 的体例），越限以 `E0035`（数值越界）报。
+pub const MAX_STRING_BYTES: usize = wlwl_std::compress::MAX_DECOMPRESSED;
+
 /// `REPEAT(s, n)` — `n` copies of `s`. n must be ≥ 0 (negative → E0030).
 fn builtin_repeat(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
     let (s, n) = expect_arity2("REPEAT", &args)?;
     match (s, n) {
         (Value::String(s), Value::Integer(n)) if *n >= 0 => {
-            // Spec §9.5: integer arithmetic uses saturating semantics.
-            // `String::repeat(usize)` panics on overflow, so we cap at
-            // `isize::MAX` (≈ 9.2 EB on 64-bit) — same trade-off as
-            // the operator machinery in `builtin_add_integer`.
-            let n_usize = (*n as u64).min(usize::MAX as u64) as usize;
-            Ok(Outcome::normal(Value::String(s.repeat(n_usize))))
+            // ⚠ [SR-031] **空串直接短路**：修复前 `REPEAT("", 10^18)` 会进入
+            // `str::repeat` 的 10^18 次循环（结果恒为 `""`）⇒ 那不是 abort，
+            // 是**近乎不返回** ⇒ 同样不可接受。
+            if s.is_empty() {
+                return Ok(Outcome::normal(Value::String(String::new())));
+            }
+            // ⚠ [SR-031] **上限在分配之前判定**：修复前这里直接
+            // `s.repeat(n)` ⇒ 分配失败走 `handle_alloc_error` ⇒ 进程
+            // **abort**（不是 panic、没有诊断、退出码无归属）⇒ 语言核心册
+            // §11 的「失败可见」被破坏。
+            //
+            // 判定分两格：
+            // ① `n × len` 溢出整数域 ⇒ 数值越界（语言核心册 §2.2：整数
+            //    运算溢出抛 `E0035`）；
+            // ② 结果字节数超出 [`MAX_STRING_BYTES`] ⇒ 同样以 `E0035` 报
+            //    （规范 §11.3 的 `E0035` 行只写了「整数运算溢出；浮点转整数
+            //    越界」⇒「结果长度超出上限」这一格属**待登记的差异项**，
+            //    见审计报告 §11.1）。
+            let total = (*n as u64).checked_mul(s.len() as u64).ok_or_else(|| {
+                builtin_error(
+                    ErrorCode::E0035,
+                    "REPEAT",
+                    format!(
+                        "result length overflows the integer range (n = {n} × {} bytes)",
+                        s.len()
+                    ),
+                )
+            })?;
+            if total > MAX_STRING_BYTES as u64 {
+                return Err(builtin_error(
+                    ErrorCode::E0035,
+                    "REPEAT",
+                    format!(
+                        "result length {total} bytes exceeds the {MAX_STRING_BYTES}-byte limit"
+                    ),
+                ));
+            }
+            // ⚠ `n` 已被上面的上限夹住（`len ≥ 1` ⇒ `n ≤ total ≤ 64 MiB`）
+            // ⇒ 这里转 `usize` 不会截断。
+            Ok(Outcome::normal(Value::String(s.repeat(*n as usize))))
         }
         (Value::String(_), Value::Integer(_)) => Err(type_error(
             "REPEAT",
@@ -2122,22 +2169,49 @@ fn builtin_repeat(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> 
 }
 
 /// `PAD_START(s, n, c)` / `PAD_END(s, n, c)` share a helper.
-fn pad_with(s: &str, n: usize, c: char, side: &str) -> String {
-    let len = s.chars().count();
-    if len >= n {
-        return s.to_string();
+///
+/// ⚠ [SR-031] **上限在分配之前判定**（同 `builtin_repeat`）：`n` 是**码点数**，
+/// 而分配按**字节**算 ⇒ 结果字节数 = `s.len() + (n − 码点数) × c.len_utf8()`
+/// —— 这是**精确值**（不是估计）⇒ 算完再判 ⇒ 分配永不超限。
+fn pad_with(op: &str, s: &str, n: i64, c: char) -> WlwlResult<String> {
+    let len = s.chars().count() as u64;
+    // 负数按 0 处理（与修复前 `(*n).max(0)` 同口径）。
+    let target = if n < 0 { 0u64 } else { n as u64 };
+    if target <= len {
+        return Ok(s.to_string());
     }
-    let pad_count = n - len;
-    let pad: String = std::iter::repeat_n(c, pad_count).collect();
-    let mut out = String::with_capacity(n);
-    if side == "start" {
+    let pad_count = target - len;
+    let pad_bytes = pad_count.checked_mul(c.len_utf8() as u64).ok_or_else(|| {
+        builtin_error(
+            ErrorCode::E0035,
+            op,
+            format!("result length overflows the integer range (n = {n})"),
+        )
+    })?;
+    let total = (s.len() as u64).checked_add(pad_bytes).ok_or_else(|| {
+        builtin_error(
+            ErrorCode::E0035,
+            op,
+            format!("result length overflows the integer range (n = {n})"),
+        )
+    })?;
+    if total > MAX_STRING_BYTES as u64 {
+        return Err(builtin_error(
+            ErrorCode::E0035,
+            op,
+            format!("result length {total} bytes exceeds the {MAX_STRING_BYTES}-byte limit"),
+        ));
+    }
+    let pad: String = std::iter::repeat_n(c, pad_count as usize).collect();
+    let mut out = String::with_capacity(total as usize);
+    if op == "PAD_START" {
         out.push_str(&pad);
         out.push_str(s);
     } else {
         out.push_str(s);
         out.push_str(&pad);
     }
-    out
+    Ok(out)
 }
 
 /// `PAD_START(s, n, c)` — pad to length `n` with `c` on the left.
@@ -2152,11 +2226,11 @@ fn builtin_pad_start(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcom
                 )
             })?;
             Ok(Outcome::normal(Value::String(pad_with(
+                "PAD_START",
                 s,
-                (*n).max(0) as usize,
+                *n,
                 pad_char,
-                "start",
-            ))))
+            )?)))
         }
         _ => Err(type_error(
             "PAD_START",
@@ -2177,11 +2251,8 @@ fn builtin_pad_end(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome>
                 )
             })?;
             Ok(Outcome::normal(Value::String(pad_with(
-                s,
-                (*n).max(0) as usize,
-                pad_char,
-                "end",
-            ))))
+                "PAD_END", s, *n, pad_char,
+            )?)))
         }
         _ => Err(type_error(
             "PAD_END",

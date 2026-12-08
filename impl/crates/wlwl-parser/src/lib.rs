@@ -64,6 +64,9 @@ use wlwl_lexer::{lex, Token, TokenKind};
 pub use wlwl_error::ErrorCode;
 use wlwl_error::ErrorCode as EC;
 
+pub mod work;
+pub use work::{parser_work_counters, reset_parser_work_counters, ParserWorkCounters};
+
 /// Non-fatal diagnostic emitted by the parser (v0.3 §14.5 warning
 /// codes). Returned alongside the `Expr` from `parse_with_warnings`
 /// so the caller can choose whether to surface them, batch them
@@ -661,6 +664,10 @@ impl Parser {
     }
 
     fn expect_specific(&mut self, code: ErrorCode, expected: &str) -> WlwlResult<Token> {
+        // [SR-022] 计量点①：**调用次数** —— 它的作用是证明计数器是活的
+        // （成功路径上 `debug_formats` 恒为 0，没有这一项就无法区分
+        // 「一次都没格式化」与「计数器根本没接上」）。
+        work::add_parser_work(|w| w.expect_calls += 1);
         if self.at_eof() {
             let (line, col, _, _) = self.span_here();
             return Err(self.err_at(
@@ -671,8 +678,13 @@ impl Parser {
         }
         // Peek first; only consume if it matches. This way a mismatch
         // doesn't eat the wrong token.
-        let peeked = self.peek().clone();
-        let actual = format!("{:?}", peeked);
+        //
+        // [SR-022] 修复前这里**无条件** `self.peek().clone()` +
+        // `format!("{:?}", peeked)` ⇒ 解析主通道每个标点都白付一次
+        // Debug 格式化分配（**哪怕匹配成功**）。现在：
+        // ① 判别式比较直接看 `self.peek()`（`mem::discriminant` 只看变体
+        //    标签）⇒ **不再克隆**；
+        // ② 「实际 token」的调试文本**只在错误分支**才物化。
         let want = match expected {
             "'('" => TokenKind::LParen,
             "')'" => TokenKind::RParen,
@@ -707,9 +719,13 @@ impl Parser {
                 ));
             }
         };
-        if std::mem::discriminant(&peeked) == std::mem::discriminant(&want) {
+        if std::mem::discriminant(self.peek()) == std::mem::discriminant(&want) {
             Ok(self.advance())
         } else {
+            // ⚠ [SR-022] 计量点②：调试文本**在这里**才被物化
+            // （修复前它在匹配成功时也被物化了一次）。
+            work::add_parser_work(|w| w.debug_formats += 1);
+            let actual = format!("{:?}", self.peek());
             let (line, col, _, _) = self.span_here();
             Err(self.err_at(
                 code,

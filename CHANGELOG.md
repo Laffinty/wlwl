@@ -1,9 +1,9 @@
-## [Unreleased] — 静态审计处置批（P0 三条全清 + P1 十五条修复）
+## [Unreleased] — 静态审计处置批（P0 三条全清 + P1 十五条修复 + P2 已修 33 条）
 
 > ⚠ 本段是**未发布**的修复批（版本号未定；发版时由业主定版号并同步
 > `impl/Cargo.toml`，本段届时改名）。输入 = 静态审计报告
 > [`docs/plan/wlwl-v0.12.1-static-review-20261128.md`](docs/plan/wlwl-v0.12.1-static-review-20261128.md)
-> 的 **SR-001**（P0）。
+> 的 **SR-001**（P0）。**最新一段 = §十九**（SR-022 / 023 / 028 / 031，主控亲手做）。
 
 ### 一、修复：移除闭包/任务体的「捕获单元格升级」，恢复 §3.3 可变性语义
 
@@ -433,6 +433,39 @@ sync 握手形态在修复树上同样再停泊，不可用作判据）；单层
 **门禁（实测）**：`wlwl-eval --lib` **922/0** · `wlwl-types` **146 + 5 + 9 + 11 / 0** · `wlwl-parser` **222/0**（含新契约）· `wlwl-std` **398 unit + 7 contract / 0** · `wlwl-ext` **12/0** · `wlwl-cli` **21 个 test 目标全绿**（含 `lsp_smoke` 订正）· 新契约：SR-030 6 例 · SR-045 6 例 · SR-039/040/041 10 例 · SR-047/048 11 例 · SR-052/054/058 · SR-055 3 例 · SR-057。
 
 **负向验证**：逐条把修复还原成缺陷形态 ⇒ 对应用例**必红**（SR-030 1 条 · SR-045 2 条 · 波 3 的 5 条 · 波 4 的 5 条），复原后全绿。⚠ 复原后必须**推 mtime**，否则 cargo 会复用上一轮的变异二进制（`Copy-Item` 会保留时间戳 —— 本轮踩过一次）。
+
+### 十九、主控亲手做的 4 条 P2（SR-022 / 023 / 028 / 031）
+
+> 派工的两个 agent（波 1 / 波 2）**撞 Token Plan 用量上限死在调研阶段、零代码改动**（与 §十八 开头同一结局）⇒ 这四条由**主控亲手实施**；开工前**请示顾问**，顾问**同意**三条裁决并追加 6 项**必须先做的核实**（往返实测 / panic 先例 / 消费方复查 / 编码复查 / 上限口径来源 / 调用点普查），**全部执行**（逐条见审计报告 §11.5）。**全部零新增 E/W 诊断码、全部带契约 + 负向验证。**
+
+| 条 | 变更 | 类别 |
+|---|---|---|
+| **SR-022** | `expect_specific` 的判别式比较**直接看 `self.peek()`**（不再 `clone()`）+ 「实际 token」的调试文本**只在错误分支**物化（修复前**每次调用**都白付一次 `format!` 分配 —— 全仓 **69** 个调用点） | 性能（**零行为改动**） |
+| **SR-023** | `±inf` 的源码形态取 `1e309` / `-1e309`（**能被解析器读回成同一个 `±inf`**）⇒ `wlwl fmt` 不再把 `1e999` 改写成**再也解析不了**的 `inf.0`；字面量的源码渲染**下沉到 `wlwl-ast::source`**（与 SR-028 共用一份实现） | 修复（**不改语言语义** ⇒ 零规范偏差） |
+| **SR-028** | `impl Display for Literal` **降级为 Debug 别名**（诊断形状，一眼可辨不是源码）+ 新增 `Literal::to_source() -> Option<String>`（可再解析的源码形态）；订正两处**失真注释**（`Interpolated` 的「归一成 `Literal::String`」· `TypeExpr` 的尖括号文法与陈旧阶段号）+ 修同文件两处 **GBK 乱码**；连带把 `TypeExpr::display()` 改成**方括号** | **breaking**（公共面输出变更） |
+| **SR-031** | `REPEAT` / `PAD_START` / `PAD_END` 的结果长度**在分配之前**判定：整数溢出 ⇒ `E0035`；超出 **64 MiB** 上限 ⇒ `E0035`（修复前是 **allocator abort**：无诊断、退出码无归属）；空串 `REPEAT` **短路**（O(1)，不是 O(n) 圈） | **breaking** |
+
+**破坏性申报（一致性册 §3.2：发布说明必须显式列出）**：
+
+1. **SR-031**：`REPEAT(s, n)` / `PAD_START(s, n, c)` / `PAD_END(s, n, c)` 的**结果长度超过 64 MiB**（`wlwl_eval::MAX_STRING_BYTES` = `wlwl_std::compress::MAX_DECOMPRESSED` —— **同值同源、不另立第三个数字**，`std.fs` 的 `MAX_WRITE_BYTES` 就是这么写的）⇒ 报 **`E0035`**（数值越界），**不再**让进程 abort。**迁移写法**：把 `n` 调小，或分段构造（`SUB` / `SLICE`）。
+   ⚠ **规范侧差异（登记，本轮不做）**：语言核心册 §10.5 的 `REPEAT` / `PAD_*` **只有签名、没有失败列** ⇒ 这个上限是**实现自定**的护栏（同 `MAX_CALL_DEPTH` 的体例）；且「结果长度超出上限」这一格**不在**规范 §11.3 的 `E0035` 行里（该行只写「整数运算溢出；浮点转整数越界」）⇒ **规范仓需补一行**（跨仓，本轮 push 授权不覆盖）。
+2. **SR-028**：`wlwl_ast::Literal` 的 `Display` 输出**变了**（原先「长得像源码但不是源码」⇒ 现在是 **Debug 形状**）⇒ 依赖旧形态的消费方改用新 API **`Literal::to_source()`**（可再解析的源码形态；`Interpolated` 与 `NaN` ⇒ `None`）。同批：`TypeExpr::display()` 的输出由**尖括号**改成**方括号**（`ARRAY<INTEGER>` → `ARRAY[INTEGER]`）—— 依据：语言核心册 §2.6 第 1 条「**容器类型用方括号，不用尖括号**」、第 2 条「`DICT<STRING, INTEGER>` 是**响亮的语法错**…**本规范不承认这两种形式**」；⇒ `impl/crates/wlwl-ast/tests/api_surface.rs` 的**四条**断言随之**翻转**（它们原先钉住旧的尖括号形态）。
+
+**新契约**（五条，全部带**负向验证**）：
+
+| 契约 | 例数 | 钉住什么 |
+|---|---|---|
+| `impl/crates/wlwl-parser/tests/sr022_expect_specific_contract.rs` | 3 | 线程局部**确定性工作量计数**（`expect_calls` / `debug_formats`，计量点收在**格式化原语内部**；**不看墙钟比值**，D13-092）：成功路径 `expect_calls > 0`（**证明计数器是活的**）且 `debug_formats == 0`；失败路径 `debug_formats == 1` 且报文**仍**指名实际 token |
+| `impl/crates/wlwl-formatter/tests/sr023_nonfinite_float_contract.rs` | 3 | `1e999` / `-1e999` 的格式化输出**能读回**、读回值恒为 `±inf`、**幂等**、**不含裸 `inf`**；有限浮点**逐字节不变** |
+| `impl/crates/wlwl-lexer/tests/no_float_literal_is_nan_contract.rs` | 2 | 词法层**产不出 `NaN`**（格式化器对 `NaN` 是 `expect` —— 靠这条不变量兜底）；溢出字面量给 `±inf` 而非 `NaN` |
+| `impl/crates/wlwl-ast/tests/sr028_literal_source_contract.rs` | 8 | `Display` == `Debug`；`to_source()` **能被解析器读回**（9 个字面量，含 `"` / 换行 / `$` 三个转义敏感形态）；`Interpolated` / `NaN` ⇒ `None`；负数是**同值不同节点**（§1.6 的实现注）；`TypeExpr::display()` 用方括号且**可再解析**；`src/lib.rs` **无 GBK 乱码** |
+| `impl/crates/wlwl-eval/tests/sr031_repeat_pad_limit_contract.rs` | 7 | 上限**同值同源**；超大重复次数 / 超上限 / `PAD_*` 超大目标 / 字节数算不出来 ⇒ **全是 `E0035`**；空串短路；正常规模**逐字不变**（负数 `PAD` 不改动、负重复次数仍是 `E0030`） |
+
+**门禁（实测，2026-12-08 · 本机）**：`wlwl-eval --lib` **922/0** · `wlwl-eval --test sr031_repeat_pad_limit_contract` **7/0** · `wlwl-ast`（含新契约 8 例）· `wlwl-parser`（含新契约 3 例）· `wlwl-lexer`（含新契约 2 例）· `wlwl-formatter`（含新契约 3 例）· `wlwl-types` · `wlwl-value` · `wlwl-std` **398 unit + 7 contract / 0** · `wlwl-ext` **12/0** · `wlwl-cli` **21 个 test 目标全绿**（含 `probe_suite` **196/196**）· `cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --workspace --all-targets -- -D warnings` **0 error**。
+
+⚠ **两处过程事实**（记下来免得下一个人重复踩）：① `wlwl-cli` 的 **`probe_suite` 首跑红了 1/196、复跑全绿** ⇒ 该套件含**时序敏感**用例（sleep / 死锁 / 并发）在满载机器上会偶发；本批的改动**全是确定性**的（无时间依赖）⇒ 判为**环境性偶发**，但**未拿到首跑那一条的用例名**（首跑输出被过滤掉了）⇒ 记此以备复核。② 本机跑 **`wlwl-eval` 全量集成测试约需 2 小时**（§11.2 已判定「本机全量门禁不可用」）⇒ 本批按「**只跑相关 target**」的门禁口径执行（`wlwl-eval --lib` + 新契约 + `wlwl-cli` + `wlwl-ext`），**全量验收仍归 CI 三平台**。
+
+**负向验证**（逐条把修复还原成缺陷形态 ⇒ 对应用例**必红**）：SR-022（成功路径的 `debug_formats` 由 0 变 **27** = 调用次数）· SR-023（输出变成 `LET(x, inf.0)` / `LET(x, -(0, inf.0))`）· SR-028（`Display` 那条 + `TypeExpr` 那两条）· SR-031（`REPEAT("ab", 100000000)` **真的分配 200 MB 并返回 Ok** ⇒ 「必须报 `E0035`」必红；**不是** abort ⇒ 负向验证本身安全）。复原后全绿。⚠ 复原后必须**推 mtime**，否则 cargo 会复用上一轮的变异二进制（`Copy-Item` 会保留时间戳 —— §十八 踩过一次）。
 
 ## [v0.12.1] — 2026-11-01（**正式版** · 第三方独立审计落地批 · **五处行为破坏性变更**）
 

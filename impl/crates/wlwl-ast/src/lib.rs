@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod sha256;
+pub mod source;
 pub mod stable;
 
 /// Source code location (file + line/column spans).
@@ -53,8 +54,18 @@ pub enum Literal {
     String(String),
     /// v0.6 `Sec. 1.8`: string literal with one or more `${expr}`
     /// interpolation segments. Text segments alternate with expression
-    /// segments. Always at least one part; the degenerate single-text
-    /// case is normalized to `Literal::String` by the parser.
+    /// segments. Always at least one part.
+    ///
+    /// ⚠ **[SR-028 · 2026-12-08] 此前这里写着「单文本退化形态由解析器归一成
+    /// `Literal::String`」—— 那是**错的**。**实测**：`wlwl-parser` 的
+    /// `parse_string` **始终**产出 `Literal::Interpolated`，它自己的文档明写
+    /// 「single-text degenerate case is preserved as-is」⇒ 单文本形态
+    /// **原样保留**，不会被归一。这条失真已订正（照旧写法，读 AST 的人会以为
+    /// 单文本插值这种形态根本不存在）。
+    ///
+    /// ⚠ **它没有源码形态**：`${…}` 里是完整表达式，要渲染成源码得有一整套
+    /// 表达式打印器 ⇒ [`Literal::to_source`] 对它返回 `None`（规范形式由
+    /// `wlwl-formatter` 产出）。
     Interpolated(Vec<StrPart>),
     Boolean(bool),
     Null,
@@ -71,17 +82,29 @@ pub enum StrPart {
 
 /// Structured type expression (v0.3 `Sec. 2.4`).
 ///
-/// The grammar we parse (Phase 3 閳?post-Phase 4):
+/// **实测得到的语法**（`wlwl-parser` 的 `parse_type_annotation` /
+/// `parse_type_expr_from_pieces`）—— **尖括号不是**类型表达式的语法
+/// （词法层不认 `<` ⇒ 尖括号写法再解析直接 `E0010`，`wlwl-parser` 自己的
+/// 注释就记着这个坑）：
 /// ```text
-/// type_expr  ::= IDENT                    // `INTEGER`, `FLOAT`, `BOOLEAN`, ...
-///             |  "ARRAY" "<" type_expr ">"
-///             |  IDENT "<" type_expr ("," type_expr)* ">"  // `DICT`, `OK`, `ERR`, ...
+/// type_expr  ::= IDENT                        // `INTEGER`, `FLOAT`, `BOOLEAN`, ...
+///             |  "ARRAY" "[" type_expr "]"
+///             |  IDENT "[" type_expr ("," type_expr)* "]"   // `DICT`, `OK`, `ERR`, ...
+///             |  IDENT ":" type_expr           // v0.10 的受约束类型变量 `T: Comparable`
 /// ```
 ///
-/// The two named forms are `Array { element }` and `Generic { name, args }`;
-/// bare identifiers are `Ident { name }`. Function types (`FUN(...) -> T`)
-/// are reserved for v0.4 -- the parser surfaces them as `Generic` with
-/// a `FUN` head and a single trailing-element convention.
+/// The named forms are `Array { element }` and `Generic { name, args }`;
+/// bare identifiers are `Ident { name }`; the constrained form is
+/// `Bounded { name, bound }` (v0.10 Step 9).
+///
+/// ⚠ **[SR-028 · 2026-12-08] 这段注释此前写的是「Phase 3 → post-Phase 4」
+/// 的阶段叙事 + **尖括号**文法 —— 两处都失真**：阶段号早已过期（本形状现在
+/// 服务的是 v0.10 静态契约层的运行期那一层），尖括号从来不是本语言的类型
+/// 语法。
+///
+/// ⚠ **函数类型在这个形状里表达不了**：`FUN((a: INTEGER) : INTEGER, ...)`
+/// 是 v0.10 静态契约层的语法，由 `wlwl_types::Ty` 承载（那边的 `Display`
+/// 才是**可往返**的渲染）⇒ 本形状只覆盖运行期类型标注。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TypeExpr {
     Ident {
@@ -130,20 +153,27 @@ impl TypeExpr {
     /// Render back to source text (round-trips the parser for
     /// stable, readable snapshots). Not used for any semantic check
     /// -- the runtime ignores type annotations.
+    ///
+    /// ⚠ **[SR-028 · 2026-12-08] 此前这里渲染的是**尖括号**
+    /// （`ARRAY<INTEGER>`）—— 那**不是**本语言的类型语法 ⇒ 渲染结果
+    /// **不可再解析**（`wlwl-parser` 自己的注释就记着这个坑：再 parse
+    /// 直接 `E0010`）⇒ 现在改成**方括号**（`ARRAY[INTEGER]`），
+    /// 渲染结果与解析器**同形**。
+    ///
+    /// ⚠ **函数类型仍不在这个形状里**（`FUN((a: INTEGER) : INTEGER, ...)`
+    /// 属于 v0.10 静态契约层，由 `wlwl_types::Ty` 承载）。
     pub fn display(&self) -> String {
         match self {
             TypeExpr::Ident { name, .. } => name.clone(),
             TypeExpr::Array { element, .. } => {
-                format!("ARRAY<{}>", element.display())
+                format!("ARRAY[{}]", element.display())
             }
             TypeExpr::Generic { name, args, .. } => {
                 let parts: Vec<String> = args.iter().map(|a| a.display()).collect();
-                format!("{}<{}>", name, parts.join(", "))
+                format!("{}[{}]", name, parts.join(", "))
             }
-            // [v0.10 Step 9] 带约束的变量。这里沿用上面那个尖括号风格
-            // (它本来就**不往返** —— 见 `wlwl-parser` 里 Step 3 记下的
-            // 那个坑:尖括号解析不回来)。真正可往返的渲染在
-            // `wlwl_types::Ty` 的 `Display`,那才是签名生成器用的。
+            // [v0.10 Step 9] 带约束的变量 `T: Comparable` —— 约束语法
+            // 本身就是 `:`（`parse_braced` 认 `:`）⇒ 与解析器同形。
             TypeExpr::Bounded { name, bound, .. } => {
                 format!("{}: {}", name, bound.display())
             }
@@ -173,27 +203,33 @@ impl TypeAnnotation {
 
 /// One parameter of a `FUN` literal (v0.3 `Sec. 8.2` plus `Sec. 2.4`
 /// per-param annotation support; P3-011 adds default and rest).
+///
+/// ⚠ **[SR-028 · 2026-12-08] 这是**诊断用**显示，**不是源码**。**
+///
+/// 修复前它输出的东西**长得像源码但不是源码**：字符串**不转义**
+/// （值 `a"b` ⇒ 输出 `"a"b"` ⇒ 不可再解析），插值走 Rust 的 `{:#?}`
+/// （多行 Debug 文本 ⇒ 与 wlwl 语法毫无关系）⇒ 消费方很容易把它当源码用
+/// ⇒ 现在**降级为 Debug 别名**（形状一眼可辨：诊断用，不是源码）。
+///
+/// 要**可再解析的源码形态**请用 [`Literal::to_source`]（规范形式由
+/// `wlwl-formatter` 产出）。
 impl std::fmt::Display for Literal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Literal::Integer(v) => write!(f, "{}", v),
-            Literal::Float(v) => write!(f, "{}", v),
-            Literal::String(s) => write!(f, "\"{}\"", s),
-            Literal::Interpolated(parts) => {
-                write!(f, "\"")?;
-                for p in parts {
-                    match p {
-                        StrPart::Text(s) => write!(f, "{}", s)?,
-                        // Expr doesn't implement Display; use Debug for
-                        // round-trip printing (this is best-effort).
-                        StrPart::Expr(e) => write!(f, "${{{:#?}}}", e)?,
-                    }
-                }
-                write!(f, "\"")
-            }
-            Literal::Boolean(b) => write!(f, "{}", if *b { "TRUE" } else { "FALSE" }),
-            Literal::Null => write!(f, "NULL"),
-        }
+        write!(f, "{:?}", self)
+    }
+}
+
+impl Literal {
+    /// 该字面量的**源码形态**（能被解析器读回成**同一个值**）。
+    ///
+    /// ⚠ **同一个节点**只在非负数上成立：语言核心册 §1.6 的实现注写明前导
+    /// 符号字面量 `-x` 在语法分析阶段被改写成 `-(0, x)` ⇒ 负数的源码形态读
+    /// 回来是**一元减号调用**（值相同、节点不同）。
+    ///
+    /// `None` = 该字面量**没有**源码形态：`Interpolated`（插值里是完整
+    /// 表达式）与 `NaN`（词法层产不出）⇒ 见 [`crate::source`] 的三条不变量。
+    pub fn to_source(&self) -> Option<String> {
+        source::literal_to_source(self)
     }
 }
 
@@ -205,10 +241,10 @@ pub struct FunParam {
     /// tools / docs / future strict-mode can use it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub type_annotation: Option<TypeAnnotation>,
-    /// Optional default expression (`name = expr`, spec 鎼?.2). P3-011.
+    /// Optional default expression (`name = expr`, spec §8.2). P3-011.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_expr: Option<Box<Expr>>,
-    /// `*rest` variadic tail marker (spec 鎼?.2). P3-011.
+    /// `*rest` variadic tail marker (spec §8.2). P3-011.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_rest: bool,
     pub span: Span,
