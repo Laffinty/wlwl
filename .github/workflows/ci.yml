@@ -302,7 +302,14 @@ jobs:
         shell: bash
         working-directory: impl
         run: |
-          set -o pipefail
+          # ⚠ **GitHub 的 bash 默认带 `-e`** ⇒ 任何失败的命令会**立刻中断整个
+          # 步骤** ⇒ 失败管道后面那圈 `::error::` 就**永远跑不到**。
+          # ⇒ 这里必须先 `set +e`（把 `-e` 关掉）、跑完管道取回退出码、
+          # 再 `set -e` 恢复 ⇒ 然后才发 annotation、最后按原退出码失败。
+          # （这是第一次落地时踩到的：**本地自检脚本没在 `-e` 下跑** ⇒
+          #   本地绿、CI 上 annotation 一条都没有 ⇒ 自检必须复刻 runner 的
+          #   `-e` 语义，见 CHANGELOG §二十一 的补记。）
+          set +e
           {
             if [ ! -f Cargo.lock ]; then
               echo "::group::generate Cargo.lock (first run)"
@@ -312,6 +319,7 @@ jobs:
             cargo deny --locked --all-features check
           } 2>&1 | tee deny.log
           status=${PIPESTATUS[0]}
+          set -e
           if [ "$status" -ne 0 ]; then
             while IFS= read -r line; do
               echo "::error title=cargo-deny::${line}"

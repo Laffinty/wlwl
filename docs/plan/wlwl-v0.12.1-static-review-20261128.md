@@ -568,7 +568,13 @@
 
 ⚠ **仍然只差那几行**：日志端点（`/actions/jobs/{id}/logs`）要鉴权、check-run 的 `output`/`annotations` 都是空 ⇒ **需要业主从 run 页面复制 `cargo-deny check` 那一步的输出**（现在这一步**真的会跑**，输出很可能只有 1~3 行）。⚠ 若确认是公告库取不到 ⇒ 修法方向是**在 CI 里缓存/固定公告库**（`Swatinem/rust-cache` 缓存 `$CARGO_HOME/advisory-dbs`，或 `[advisories] db-urls` 指镜像），**但不在拿到日志前动手**（不猜着改 CI）。
 
-**2026-12-09（业主授权后）**：**把「等人工贴日志」这个卡点拆掉了** —— `.github/workflows/ci.yml` 的 `cargo-deny check` 一步改为：全量输出 `tee` 到 `deny.log` + **失败时逐行发 `::error::` annotation** ⇒ annotation 可从 check-run 的 annotations 端点**无需鉴权**读到 ⇒ **下一次这条门禁红时，我自查即可**（不必再等人工复制）。⚠ **只改这一步**、**不改判定标准**、**不猜根因**（不缓存公告库 / 不固定 db-urls / 不动 `deny.toml`）。本地自检（Git Bash，按与 run 块**逐字一致**的形状）：失败分支逐行发出 annotation 且退出码原样（EXIT=1）· 成功分支不发 annotation（EXIT=0）· `ci.yml` 经 `yaml.safe_load` 解析通过。
+**2026-12-09（业主授权后）**：**把「等人工贴日志」这个卡点拆掉了** —— `.github/workflows/ci.yml` 的 `cargo-deny check` 一步改为：全量输出 `tee` 到 `deny.log` + **失败时逐行发 `::error::` annotation** ⇒ annotation 可从 check-run 的 annotations 端点**无需鉴权**读到 ⇒ **下一次这条门禁红时，我自查即可**（不必再等人工复制）。⚠ **只改这一步**、**不改判定标准**、**不猜根因**（不缓存公告库 / 不固定 db-urls / 不动 `deny.toml`）。
+
+⚠ **2026-12-09 当天的实测与订正（重要）**：run #48316185390（head `8ad1cd3`，含该改动）**三平台的红点读到了**：ubuntu 与 windows ⇒ 第 11 步 ✅ · 第 12 步 ✅ · **第 13 步 ❌** · 第 14 步 skipped；**macOS 那一列是 `cancelled`**（annotation：「The job was not acquired by Runner of type hosted even after multiple attempts」+「Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times」⇒ **macOS 的第 13 步结果未知**，属**外部容量原因**，另记）。
+
+⚠⚠ **但「机器可读」这层第一次落地**没生效** ⇒ 一条 annotation 都没发出来 ⇒ 根因不是 cargo-deny，是**我的机制自己有 bug**：**GitHub 的 bash 默认带 `-e`** ⇒ `cargo deny` 一失败，**整条管道直接中断步骤** ⇒ 后面那圈 `::error::` **根本没跑到**。⇒ **同一次落地里那句「本地自检通过」是不充分的**：本地脚本**没在 `-e` 下跑**（而且脚本自己造了假 `cargo` ⇒ 第二个分支的替身被自己覆盖 ⇒ 另有一次假绿）⇒ **自检必须复刻 runner 的 `-e` 语义**。⇒ **修法**：失败管道前 `set +e`、取回 `${PIPESTATUS[0]}` 后 `set -e` 恢复、再发 annotation、最后 `exit "$status"`。**重验（`bash -e` 下）**：失败分支 EXIT=1（5 条 annotation 逐行发出）· 成功分支 EXIT=0（不发 annotation）✔。
+
+⇒ **`cargo-deny` 的根因仍然未知**（四路排除已做完）⇒ **等下一次 run 的 annotation 到达即可定位** —— 那时不需要任何人贴日志。
 
 ### 11.4 批次三剩余 5 项 · 立项材料（2026-12-07 起草）
 

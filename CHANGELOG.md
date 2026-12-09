@@ -487,6 +487,25 @@ sync 握手形态在修复树上同样再停泊，不可用作判据）；单层
 （EXIT=1）；② 成功分支：**不发**任何 annotation、EXIT=0。`ci.yml` 用
 `python -c "yaml.safe_load(...)"` 解析**通过**、改后的 run 块打印出来与预期一致。
 
+⚠ **2026-12-09 补记（第一次落地**没生效**，同一个 commit 家族里已修）**：上面这段
+自检**当时是不充分的** ⇒ 机制在 CI 上**一条 annotation 都没发出来** ⇒ 原因：
+**GitHub 的 bash 默认带 `-e`** ⇒ `cargo deny` 一失败，**整条管道直接中断步骤**
+⇒ 后面那圈 `::error::` **根本没跑到**。⇒ **本地自检脚本当时没在 `-e` 下跑**
+（脚本自己造了假 `cargo` ⇒ 第二个分支的替身被自己覆盖 ⇒ 另有一次假绿）⇒
+**自检必须复刻 runner 的 `-e` 语义**。⇒ **修法**：失败管道前 `set +e`、取回
+`${PIPESTATUS[0]}` 后 `set -e` 恢复、再发 annotation、最后 `exit "$status"`。
+**重验（本次）**：`bash -e` 下两个分支分别 EXIT=1（5 条 annotation 逐行发出）与
+EXIT=0（不发 annotation）✔。
+
+⚠ **另一条独立事实（与本条无关，外部原因）**：run #48316185390 的 **macOS 作业是
+`cancelled`**，annotation 写明「The job was not acquired by Runner of type hosted
+even after multiple attempts」+「Due to capacity constraints, jobs targeting
+macOS arm64 runners may experience longer queue times」⇒ **macOS 那一列的第 13 步
+结果未知**（不是 cargo-deny 判红）⇒ macOS runner 容量问题**另记**，不在本条范围。
+
+⚠ **本条只解决「失败原因不可见」**：`cargo-deny` 的**根因仍然未知**（四路排除
+已做完：版本 / 配置 / 公告 / 锁文件）⇒ 等下一次 run 的 annotation 到达即可定位。
+
 **门禁影响**：**无** —— 判定逻辑（`cargo deny --locked --all-features check`）
 与退出码语义**逐字未变**；只多了「把已有输出再发一份成 annotation」。
 
