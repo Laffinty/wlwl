@@ -174,7 +174,7 @@ out"#,
 // —— 甲案第 2 步(排干)的直接判据,防止把 §17.2.3 杀掉换 §17.1。
 case!(
     x24_d_own_channel_parked_sender_fails_with_e0054_before_scope_returns,
-    r#"LET MUT(h, 0);
+    r#"LET(h, 0);
 LET(out, SCOPE(FUN(() ,
     LET(ch, CHANNEL_NEW(1));
     CHANNEL_TRY_SEND(ch, 1);

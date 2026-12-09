@@ -205,11 +205,7 @@ pub enum ErrorCode {
     E0102, // unhandled ERR escaped to top level
     E0103, // unhandled ERR was discarded (v1.0 §8.6)
     // v0.3 搂14.5 warning codes (added in P3-011).
-    // ⚠ [SR-038 · 2026-12-06] 本码的**全部**发射点在 `wlwl-cli` 的**清单体检**:
-    // `wlwl.toml` 不可用 / `[features]` 未知键 / 值形状非法(位置 `0:0`)。
-    // 「未定义名字」是**运行期 `E0020`**,parser 的 `lint` pass 不发 `W0001`
-    // —— 原注「undefined name (read)」与实现不符。
-    W0001, // manifest / [features] health check (was mislabelled "undefined name (read)")
+    W0001, // undefined name (read)
     W0010, // unused LET binding
     W0011, // unused function parameter (`_` prefix silences)
     W0012, // duplicate LET in same scope

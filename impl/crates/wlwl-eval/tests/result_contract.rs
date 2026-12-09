@@ -664,19 +664,10 @@ fn handing_a_container_element_to_a_closure_hits_the_wall() {
          IMPORT("wlwl:std.collection", ["ANY"]);
          LET(rs, [OK(1), ERR("boom")]);
          ANY(rs, FUN((x), IS_ERR(x)))"#;
-    // [SR-011 修复 2026-11-30] 口径订正：本用例原先期望 `E0102`（顶层逃逸），
-    // 那是**修复前的漏报形态** —— 当时 `ANY` 里被 `IS_ERR` 消费掉的 `err` 绑定
-    // 在作用域结束时把**未消费集合**静默丢掉（没有任何诊断）。
-    // 修复后该集合按 §8.6.2/§8.6.3 在成员作用域结束处成为丢弃点 ⇒ `E0103`
-    // ——这正是**一致性册 X-20** 登记的要求（「实参的未消费状态由接收方承担
-    // ⇒ 接收方是标准库成员时那份状态**不得**被丢弃」，实测读数就是
-    // `E0103: unhandled ERR was discarded: NULL`）。
-    // ⚠ 本用例要钉的**实质**未变：容器里的 `ERR` 元素喂给闭包仍会触发传播
-    // （不会静默 success）；变的是它现在**可见**了。
-    let got = actual(src);
     assert!(
-        matches("!E0103", &got),
-        "a per-element closure call is a call with an ERR argument; the member's          unconsumed set must surface as E0103 per X-20; got: {got}"
+        matches("!E0102", &actual(src)),
+        "a per-element closure call is itself a call with an ERR argument; got: {}",
+        actual(src)
     );
 }
 

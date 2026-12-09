@@ -202,53 +202,6 @@ fn kill_group(pgid: i32) {
     let _ = unsafe { libc::killpg(pgid, libc::SIGKILL) };
 }
 
-/// `taskkill.exe` 的**全限定路径**([SR-058])。
-///
-/// ⚠ [SR-058] 此前是 `Command::new("taskkill")` ⇒ 由 **PATH / CWD** 解析
-///   ⇒ 当前工作目录里放一个同名可执行文件,就能劫持这条「杀进程树」的路。
-///   ⚠ **机制本身合规**:标准库册 §19.3 钦定「Windows 上杀**整棵后代树**
-///   (`taskkill /T /F`)」⇒ 要修的只是**解析面**,不是机制。
-///
-/// ⚠ 路径取 `%SystemRoot%\System32\taskkill.exe` —— `SystemRoot` 是
-///   Windows 的**系统级**环境变量(会话管理器设的),不是用户能随手改的。
-///
-/// ⚠ **取不到 `SystemRoot` 时不猜**:返回 `None` ⇒ `kill_tree` 跳过
-///   `taskkill`,只走 `child.kill()`(直接子进程)。宁可少杀一层树,也不能
-///   去跑一个**来历不明**的同名文件。
-///   ⚠ `kill_tree` 是**私有**函数 ⇒ 这里**不能**写成 intra-doc 链接
-///   （`rustdoc::private_intra_doc_links` 在 `-D warnings` 下报错 ⇒ CI 的
-///   `cargo doc` 门禁会红）。
-///
-/// 只给测试与基准读(同 `wlwl_std::regex::cache_stats` 的体例)。
-pub fn taskkill_program() -> Option<std::path::PathBuf> {
-    let root = std::env::var_os("SystemRoot")?;
-    if root.is_empty() {
-        return None;
-    }
-    let root = std::path::PathBuf::from(root);
-    Some(root.join("System32").join("taskkill.exe"))
-}
-
-/// 杀进程树那条命令([SR-058])—— **全限定路径**,**不走 PATH / CWD**。
-///
-/// ⚠ `get_program()` 读回来的就是**交给操作系统**的那个程序路径 ⇒ 契约表
-///   断言它 ⇒ 「有人把裸 `"taskkill"` 塞回来」这条退化**必红**。
-///
-/// ⚠ 取不到 `SystemRoot` ⇒ `None` ⇒ `kill_tree` 跳过 `taskkill`,只走
-///   `child.kill()`(直接子进程)—— 那道底线**无条件**执行。
-///   ⚠ `kill_tree` 是**私有**函数 ⇒ 同上,**不能**写成 intra-doc 链接。
-///
-/// 只给测试与基准读。
-pub fn taskkill_command(pid: u32) -> Option<Command> {
-    let program = taskkill_program()?;
-    let mut cmd = Command::new(program);
-    cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    Some(cmd)
-}
-
 /// 杀掉子进程**及其整棵后代**。
 ///
 /// ⚠️ 这不是洁癖 —— `child.kill()` 在 Windows 上**只杀直接子进程**:
@@ -274,15 +227,13 @@ pub fn taskkill_command(pid: u32) -> Option<Command> {
 fn kill_tree(child: &mut std::process::Child, owned_group: Option<i32>) {
     if cfg!(windows) {
         let pid = child.id();
-        // ⚠ [SR-058] **全限定路径** —— 此前是裸 `"taskkill"` ⇒ 走 PATH / CWD
-        //   解析(CWD 里放一个同名文件就能劫持这条「杀进程树」的路)。
-        //   机制仍是标准库册 §19.3 钦定的那一条,只换了**解析面**。
-        // ⚠ 取不到 `SystemRoot` ⇒ 不跑 `taskkill`(不猜路径),退回下面那句
-        //   `child.kill()`(直接子进程)—— 那道底线**无条件**执行。
-        if let Some(mut cmd) = taskkill_command(pid) {
-            // `taskkill` 失败也不该把调用卡住 ⇒ 立刻放弃,退回 `child.kill()`。
-            let _ = cmd.status();
-        }
+        // `taskkill` 失败也不该把调用卡住 ⇒ 立刻放弃,退回 `child.kill()`。
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
     #[cfg(unix)]
     if let Some(pgid) = target_group(owned_group, own_pgrp()) {

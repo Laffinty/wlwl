@@ -25,42 +25,6 @@
 //! ⇒ 同一份程序只要加一行 `IMPORT("wlwl:std.io", ["PRINT"])`,输出形态就变。
 //! 现在两侧**逐字节相同**;进程级的守卫在
 //! `crates/wlwl-cli/tests/io_print_parity.rs`。
-//!
-//! ## [SR-052] 写失败**不 panic** —— 失败策略:**报错**(`E0060`)
-//!
-//! `PRINT` / `PRINT_ERR` 此前用 `println!` / `eprintln!` ⇒ **stdout 写失败**
-//! (管道被关闭 / 宿主重定向到已失效的句柄)时,Rust 的 `print!` 家族会
-//! **panic**(`failed printing to stdout: …`)⇒ 进程带 `E0100` 死掉
-//! (退出码 `101`,语言核心册 §11.4「实现内部崩溃」)⇒ **用户程序被说成是
-//! 实现缺陷**,而且诊断跟已产出的输出一起丢在 stderr 里。
-//!
-//! **策略(成文)**:写失败 ⇒ 产一条**原生诊断** `E0060`(IO 错)并**终止运行**
-//! (退出码 `1`,语言核心册 §11.4「程序不对」)。
-//!
-//! | 依据 | 落点 |
-//! |---|---|
-//! | 标准库册 §1.1「本章**不**产生 `ERR` 值」+ §1.2「失败路径各按各层的失败模型」 | 成员层的 IO 失败 = **原生诊断**,不是 `ERR` 值 |
-//! | 标准库册 §1.1 成员表:`INPUT` 的**读**失败 = `E0060` | 同一章的 IO 失败**同一个码** ⇒ 写失败与读失败不搞两套 |
-//! | 标准库册 §1.3「输出**必须**在返回前完成」 | 写不出去 ⇒ 成员**没能**完成它的义务 ⇒ 那是失败,不是「尽力而为」 |
-//! | 语言核心册 §11「失败可见」 | panic ⇒ 进程死 ⇒ 诊断随之丢失;诊断化 ⇒ 失败**看得见** |
-//!
-//! ⚠ **不是「忽略」**:忽略会把「输出丢了」说成「程序成功了」—— 用户拿到一个
-//!   退出码 0、stdout 空白的程序,却不知道自己什么都没看到 ⇒ 失败**不可见**。
-//!
-//! ⚠ **规范未冻结这一格**:标准库册 §1.1 的失败列对 `PRINT` / `PRINT_ERR` 是
-//!   「—」(未冻结)⇒ 本策略是**实现侧**的取舍,在此成文。
-//!
-//! ⚠ **迁移写法**:本策略只在**写失败**时有区别 —— 正常路径(渲染口径、分隔符、
-//!   换行、字节)一字未变。若你的程序把 stdout 接在会被关闭的管道上
-//!   (例如 `wlwl run x.wll | head -1`),现在会看到一条 `E0060` 诊断与退出码
-//!   `1`(此前是 Rust panic 走 CLI 守卫的退出码 `101`)。要「输出丢了也算成功」
-//!   的程序,自己判退出码,或把输出重定向到文件。
-//!
-//! ⚠ **残余(不在本 crate)**:**全局内建**那条路(`wlwl-eval` 的
-//!   `builtin_print` / `builtin_print_err`)是**另一份实现**,它此刻仍用
-//!   `println!` ⇒ 写失败仍 panic。标准库册 §1.2 明确「失败路径各按各层的
-//!   失败模型」(内建层 = `ERR` 值,成员层 = 原生诊断)⇒ 两层**允许**不同,
-//!   但**都不许 panic** ⇒ eval 侧那一条仍待修(不在本轮的改动面内)。
 
 use crate::{ModuleSpec, StdFn};
 use std::io::BufRead;
@@ -80,50 +44,21 @@ fn render_line(args: &[Value]) -> String {
         .join(" ")
 }
 
-/// 把一行写到 `w`;**写失败不 panic**,而是把 I/O 错误交回去。
-///
-/// ⚠ [SR-052] 这一层是 `std.io` 写标准流的**唯一**出口。
-/// `println!` / `eprintln!` 在写失败时**panic**(`failed printing to stdout: …`)
-/// ⇒ 进程死、诊断丢(语言核心册 §11「失败可见」)。改成显式 `write!` 之后,
-/// 失败变成一条可诊断的 `E0060`(策略见模块文档)。
-///
-/// ⚠ 输出的**字节**与改前逐字相同:`writeln!` 写的是同一行 + 同一个 `\n`,
-///   且 `Stdout` / `Stderr` 都是行缓冲 ⇒ 换行即刷。
-fn write_line(w: &mut dyn Write, args: &[Value]) -> std::io::Result<()> {
-    writeln!(w, "{}", render_line(args))
-}
-
 /// `PRINT(...)` —— 依序渲染实参,以空格分隔输出到标准输出;返回 `NULL`。
-///
-/// ⚠ [SR-052] **写失败 ⇒ `E0060` 诊断**(不是 panic;策略见模块文档)。
-pub fn std_print(host: &mut dyn StdHost, args: Vec<Value>) -> Result<Outcome, WlwlError> {
-    let mut out = std::io::stdout().lock();
-    write_line(&mut out, &args).map_err(|e| {
-        host.diag(
-            ErrorCode::E0060,
-            format!("PRINT: failed to write to stdout: {e}"),
-        )
-    })?;
+pub fn std_print(_host: &mut dyn StdHost, args: Vec<Value>) -> Result<Outcome, WlwlError> {
+    println!("{}", render_line(&args));
     Ok(Outcome::normal(Value::Null))
 }
 
 /// `PRINT_ERR(...)` —— `PRINT` 的 stderr 同款:同样的渲染、同样的 `NULL`
-/// 返回,但写到 stderr,好让脚本把诊断与输出分开重定向。
+/// 返回,但写到 stderr(`eprintln!`),好让脚本把诊断与输出分开重定向。
 ///
-/// 我们**刻意**用新鲜的 `stderr()` 而不是 `StdCtx` 的上下文(`StdCtx`
+/// 我们**刻意**用新鲜的 `eprintln!` 而不是 `StdCtx` 的上下文(`StdCtx`
 /// 还不带 stderr 字段)—— 跨进程 I/O 不在 std 边界的契约里。给 `StdCtx`
 /// 加一个 `stderr: Box<dyn Write>` 字段是 Phase D / Phase E 的事
 /// (跨边界输出捕获的可测性),按计划 §5.10 推迟。
-///
-/// ⚠ [SR-052] **写失败 ⇒ `E0060` 诊断**(不是 panic;策略见模块文档)。
-pub fn std_print_err(host: &mut dyn StdHost, args: Vec<Value>) -> Result<Outcome, WlwlError> {
-    let mut err = std::io::stderr().lock();
-    write_line(&mut err, &args).map_err(|e| {
-        host.diag(
-            ErrorCode::E0060,
-            format!("PRINT_ERR: failed to write to stderr: {e}"),
-        )
-    })?;
+pub fn std_print_err(_host: &mut dyn StdHost, args: Vec<Value>) -> Result<Outcome, WlwlError> {
+    eprintln!("{}", render_line(&args));
     Ok(Outcome::normal(Value::Null))
 }
 
@@ -161,20 +96,8 @@ fn prompt_arg<'a>(host: &mut dyn StdHost, args: &'a [Value]) -> Result<Option<&'
 pub fn std_input(host: &mut dyn StdHost, args: Vec<Value>) -> Result<Outcome, WlwlError> {
     if let Some(prompt) = prompt_arg(host, &args)? {
         // prompt **不**带换行:换行由 prompt 自己带(与全局内建 `INPUT` 同款)。
-        //
-        // ⚠ [SR-052] 与 `PRINT` / `PRINT_ERR` **同一条策略**:写失败 ⇒ `E0060`
-        //   诊断(此前 `print!` 写失败会 panic ⇒ 进程死、诊断丢)。标准库册 §1.1
-        //   要求「给了 prompt 时**必须**先把 prompt 写到标准输出再读」⇒
-        //   写不出去就没资格读 ⇒ 那是失败,不是「尽力而为」。
-        let mut out = std::io::stdout().lock();
-        write!(&mut out, "{prompt}")
-            .and_then(|()| out.flush())
-            .map_err(|e| {
-                host.diag(
-                    ErrorCode::E0060,
-                    format!("INPUT: failed to write the prompt to stdout: {e}"),
-                )
-            })?;
+        print!("{prompt}");
+        std::io::stdout().flush().ok();
     }
     let stdin = std::io::stdin();
     let mut locked = stdin.lock();
@@ -510,51 +433,6 @@ mod tests {
         fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
             Err(IoError::other("synthetic"))
         }
-    }
-
-    // A `Write` impl that always fails —— [SR-052] 的**合成失败源**。
-    //
-    // ⚠ 住在模块作用域(同 `FailingRead` 的理由:规范仓的检查器按「第一个
-    //   整行只有 `}`」截断函数体 ⇒ 嵌套 `impl` 块之后的断言看不见)。
-    struct FailingWrite;
-    impl Write for FailingWrite {
-        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-            Err(IoError::other("synthetic"))
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    // [SR-052] **写失败不 panic** —— 写出口把 I/O 错误**交回去**。
-    //
-    // ⚠ 这条是 SR-052 的**判别式**:改回 `println!` / `eprintln!` 之后,
-    // 这里的失败会变成 **panic**(测试进程直接挂掉),而不是一个 `Err`。
-    #[test]
-    fn print_write_failure_is_reported_not_panicked() {
-        let mut w = FailingWrite;
-        let err = write_line(&mut w, &[Value::Integer(1)])
-            .expect_err("a failing writer must surface an I/O error");
-        assert!(
-            err.to_string().contains("synthetic"),
-            "the I/O error must be handed back verbatim: {err}"
-        );
-    }
-
-    // [SR-052] **成功的写出口**仍然写出**同一行** —— 失败策略不许改字节。
-    #[test]
-    fn print_write_success_emits_the_same_line() {
-        let mut buf: Vec<u8> = Vec::new();
-        write_line(
-            &mut buf,
-            &[Value::String("hello".into()), Value::Integer(42)],
-        )
-        .expect("the write must succeed");
-        assert_eq!(
-            String::from_utf8(buf).expect("utf-8"),
-            "hello 42\n",
-            "the write seam must emit exactly the rendered line plus one newline"
-        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //!
 //! ## 这条契约守的是什么
 //!
-//! 审计报告（`docs/history/wlwl-v0.12.1-functional-audit.md` §5.3 的 **W-20** 行）登记的
+//! 审计报告（`docs/plan/wlwl-v0.12.1-functional-audit.md` §5.3 的 **W-20** 行）登记的
 //! 缺口是：**HTTPS 的真实握手从未被测过**。既有覆盖只有两条：
 //!
 //! 1. `https://` 且**没有加载扩展** ⇒ `ERR([kind:"TlsError", reason:"no TLS provider

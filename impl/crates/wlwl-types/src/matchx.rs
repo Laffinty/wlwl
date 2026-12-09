@@ -58,11 +58,6 @@
 //!
 //! - `Ident` / `Wildcard` 无条件匹配(所以绑定型模式在可达性上是通配);
 //! - `Literal` 走 `values_equal_loose`(整数按值、字符串按值、`NULL` 相等);
-//! - ⚠ [SR-012 · 2026-11-30] **数值跨型**:§7.2(镜像 831)明写「字面量模式
-//!   **按 §2.4 相等匹配**」,§2.4(镜像 467)明写「数字跨类型比较:
-//!   `==(1, 1.0)` 为 `TRUE`」⇒ 模式里的 `1` 与 `1.0` 是**同一个**模式 ⇒
-//!   静态层用 `LitKey::Num` / `NumKey` 把两者**归一到同一键** ——
-//!   不归一 ⇒ `W0117`「不可达子句」的判定会与运行期**分叉**。
 //! - `Array` **无 `*rest` 时是精确元数**,有 `*rest` 时是 `[n..∞)`;
 //! - `Dict` 是**键子集**匹配(值里多出来的键不影响匹配);
 //! - 构造子不匹配是**软失败**(`Ok(false)`),不是硬错误 —— 所以拿
@@ -167,8 +162,8 @@ enum Head {
 /// 猜,所以走 `Unknown` 分支。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LitKey {
-    /// **数值键** —— 整数与浮点**归一到同一个键空间**(见 [`NumKey`])。
-    Num(NumKey),
+    Int(i64),
+    Float(u64),
     Str(String),
     Bool(bool),
     Null,
@@ -176,52 +171,12 @@ enum LitKey {
     Interpolated,
 }
 
-/// 数值字面量的键。
-///
-/// ⚠ [SR-012 · 2026-11-30] **数值归一**:规范 §2.4(镜像 467)明写
-///   「数字跨类型比较:`==(1, 1.0)` 为 `TRUE`」,规范 §7.2(镜像 831)明写
-///   「字面量模式**按 §2.4 相等匹配**」⇒ 运行期 `1` 与 `1.0` 是**同一个**
-///   模式。
-///   ⇒ 静态层**必须**把两者归一到**同一个键** —— 否则 `MATCH(1.0, [[1, …]])`
-///   的「不可达子句」判定(`W0117`)会与运行期**分叉**(运行期命中,静态层
-///   判「不可达」)⇒ 用户会删掉**正确**代码。
-///   ⇒ 归一口径与运行期 `wlwl_value::values_equal`(`==` 的实现)**逐字相同**:
-///     `i64 → f64` 的 silent upcast。
-///
-/// ⚠ **只归一「值恰为整数」的浮点** —— `1.0` 与 `1` 同键,`1.5` 与任何整数
-///   不同键(运行期 `==(1, 1.5)` 是 `FALSE`)。
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum NumKey {
-    /// 整数值(整数字面量,或**值恰为整数**且落在 `i64` 范围内的浮点字面量)。
-    Int(i64),
-    /// 非整数的浮点(`f64` 没有 `Eq`;按位比较才是精确的「同一个值」)。
-    Frac(u64),
-}
-
-impl NumKey {
-    /// 把一个浮点字面量归一到数值键。
-    ///
-    /// ⚠ `2^63` 恰好是 `i64::MAX + 1` ⇒ 上界用**严格小于** `2^63` 判定
-    ///   (而不是 `<= i64::MAX as f64`,那个值在 `f64` 里已经被舍入成
-    ///   `2^63` ⇒ 会把 `2^63` 收进来,`as i64` 再饱和成 `i64::MAX`
-    ///   ⇒ 两个不同的浮点塌成同一个键)。
-    fn of_float(f: f64) -> NumKey {
-        const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
-        if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f < TWO_POW_63 {
-            NumKey::Int(f as i64)
-        } else {
-            NumKey::Frac(f.to_bits())
-        }
-    }
-}
-
 impl LitKey {
     fn of(lit: &Literal) -> LitKey {
         match lit {
-            Literal::Integer(i) => LitKey::Num(NumKey::Int(*i)),
-            // ⚠ 浮点字面量走**数值归一** ⇒ `1.0` 与 `1` 同键(见 [`NumKey`] 的
-            //   说明:不归一 ⇒ 静态层的 `W0117` 判定与运行期分叉)。
-            Literal::Float(f) => LitKey::Num(NumKey::of_float(*f)),
+            Literal::Integer(i) => LitKey::Int(*i),
+            // `f64` 没有 `Eq`;按位比较才是精确的「同一个值」。
+            Literal::Float(f) => LitKey::Float(f.to_bits()),
             Literal::String(s) => LitKey::Str(s.clone()),
             Literal::Boolean(b) => LitKey::Bool(*b),
             Literal::Null => LitKey::Null,
@@ -744,36 +699,6 @@ mod tests {
     #[test]
     fn a_duplicate_literal_clause_is_unreachable() {
         assert_eq!(codes(r#"MATCH(1, [[1, "a"], [1, "b"]]);"#), vec!["W0117"]);
-    }
-
-    /// [SR-012 · 2026-11-30] **数值归一**:`1` 与 `1.0` 是**同一个**模式
-    /// (§2.4「数字跨类型比较:`==(1, 1.0)` 为 `TRUE`」+ §7.2「字面量模式
-    /// **按 §2.4 相等匹配**」)⇒ 第二条子句不可达 ⇒ `W0117`。
-    ///
-    /// ⚠ **静态层与运行期必须一致** —— 运行期 `MATCH(1.0, [[1, …]])` 命中
-    ///   第一条子句 ⇒ 第二条**永远**跑不到 ⇒ 静态层不报就是**漏报**(用户
-    ///   会留着一条死代码)。
-    #[test]
-    fn an_int_clause_and_a_float_clause_are_the_same_pattern() {
-        assert_eq!(
-            codes(r#"MATCH(1, [[1, "a"], [1.0, "b"]]);"#),
-            vec!["W0117"],
-            "1 and 1.0 are the same pattern (§2.4 / §7.2)"
-        );
-        assert_eq!(
-            codes(r#"MATCH(1.0, [[1, "a"], [1.0, "b"]]);"#),
-            vec!["W0117"],
-            "the judgement must not depend on the scrutinee's literal type"
-        );
-    }
-
-    /// [SR-012] **值不同的两个数**仍然是两个模式 ⇒ 不报不可达。
-    #[test]
-    fn a_different_number_is_still_a_different_pattern() {
-        assert!(
-            codes(r#"MATCH(1, [[1, "a"], [1.5, "b"]]);"#).is_empty(),
-            "1 and 1.5 are different patterns (§2.4)"
-        );
     }
 
     /// 闭空间的**并集**覆盖:单看任何一行都盖不住 `[_, _]`,但

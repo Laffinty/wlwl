@@ -58,7 +58,6 @@
 //! 路径,leftmost-first 的裁决键随之不再是良定义的。所以是**不能实现**,
 //! 不只是「以后再加」。
 
-use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -973,32 +972,12 @@ impl Captures {
 
 /// `prio` 路径的**最大长度**。
 ///
-/// ⚠ **取值与 `MAX_NEST` 联动**(SR-053 定案后由 64 改为 256)。
-///
-/// `prio` 记的是「每过一次 `Split` 追加一位」的**分支选择路径**,它的长度由
-/// **模式里的分支深度**决定 —— 与输入长度无关:贪婪延伸那部分由「同起点时
-/// **后到者**更完整」这条**抵达顺序**规则兜底(见 `Hit::better_than` 的第三键),
-/// 它与路径长度无关。
-///
-/// ⚠ **旧值 64 是个未经校准的猜测**:旧注释写着「交替的选择深度是**模式里的
-/// 分支数**,与输入长度无关,64 绰绰有余」—— 但**嵌套**交替的深度是**括号
-/// 嵌套层数**,而那道闸(`MAX_NEST`)放到 256 ⇒ **65 层嵌套交替就已经把判别位
-/// 挤出封顶** ⇒ 同一左端的多个候选 `prio` 塌成同一向量 ⇒ 裁决权**全部**落到
-/// 第三键(抵达顺序)⇒ 规范 §16.2 的 **leftmost-first 被违反**:实测 64 层
-/// 嵌套交替上取到了**左最长**的那条分支(`PQ` 而不是 `P`)。
-/// 读数与复现命令见 `wlwl-eval/tests/regex_prio_contract.rs`。
-///
-/// ⇒ **封顶必须 ≥ 模式可能有的最大分支深度**,而模式的最大结构深度由编译期
-/// 那道闸(`MAX_NEST` = 256)钉死 ⇒ **`PRIO_MAX = MAX_NEST`**。
-/// 这不是「256 也不小」的直觉,是**与编译期闸同源**的推导:一条嵌套交替链
-/// 深 d ⇒ 它占 d + 1 层括号 ⇒ d ≤ `MAX_NEST` − 1 ⇒ 通往最深判别位的路径
-/// ≤ `MAX_NEST` 格 ⇒ **判别位永远落在封顶内**。
-///
-/// ⚠ **残余**(已知、本条不修):路径长度也能被**平铺**交替顶上去(平铺 N 支
-/// 的第 i 支要连过 i 个 `Split`)⇒ 平铺交替的支数超过 `PRIO_MAX` 时判别位
-/// 仍会被挤出封顶。彻底修它要**无界路径**(或把交替编译成平衡树、把路径长度
-/// 压成 log₂ 支数)—— 那是 VM 的结构性改造,须单独立项。
-pub const PRIO_MAX: usize = 256;
+/// ⚠ **封顶不损语义**:① 交替的选择深度是**模式里的分支数**,与输入长度无关,
+///   64 绰绰有余(`a|ab`、`ab|a` 这类判别式只需 1~2 格);② 贪婪延伸靠的是
+///   「同起点时**后到者**更完整」这条**抵达顺序**规则(见 `Hit::better_than` 的
+///   第三键),它与路径长度无关 —— 所以路径打平之后仍由抵达顺序正确地选出
+///   最长的那次匹配。
+pub const PRIO_MAX: usize = 64;
 
 /// 一条 NFA 线程。`prio` 是**分支选择路径**:每过一次 `Split`,高优先级
 /// 支追加 `0`、低优先级支追加 `1`。
@@ -1013,8 +992,8 @@ pub const PRIO_MAX: usize = 256;
 ///
 /// ⚠【N-026】**`prio` 是内联数组**(`[u8; PRIO_MAX]` + `prio_len`),不是
 ///   `Vec<u8>`:`Split` 分支要把它**克隆成两条支** —— 用 `Vec` 时那是**两次
-///   堆分配**(每线程每步!),而路径长度本来就封顶在 `PRIO_MAX` ⇒ 内联之后
-///   克隆只是**栈上拷 `PRIO_MAX` 字节**,**零分配**。
+///   堆分配**(每线程每步!),而路径长度本来就封顶在 64 ⇒ 内联之后克隆只是
+///   **栈上拷 64 字节**,**零分配**。
 /// ⚠【N-026】**`caps` 是 `Rc<Vec<..>>`**(写时复制):`Split` 分支要把捕获
 ///   槽位交给两条支 ⇒ `Vec` 克隆是**一次堆分配**;`Rc` 克隆只是**引用计数
 ///   +1**,真要改内容时 `Rc::make_mut` 才**复制-on-write**。
@@ -1025,12 +1004,9 @@ struct Thread {
     prio: [u8; PRIO_MAX],
     /// prio 的**有效长度**(≤ PRIO_MAX)。
     ///
-    /// ⚠ 单独记一条,是因为内联数组的**全部** `PRIO_MAX` 字节都有默认值 ——
+    /// ⚠ 单独记一条,是因为内联数组的**全部** 64 字节都有默认值 ——
     /// 不记长度就分不清「路径走到第 3 格」与「路径走到第 3 格、后面全是 0」。
-    ///
-    /// ⚠ **类型是 `u16` 不是 `u8`**:`PRIO_MAX` = 256 时,满路径的长度是
-    /// **256** —— `u8` 装不下(上限 255)⇒ 用 `u8` 会在满路径上**回绕**。
-    prio_len: u16,
+    prio_len: u8,
 }
 
 /// `mem::take` 借走 `clist` 槽位后留下的空壳(`advance` 的热路径要用)。
@@ -1065,8 +1041,8 @@ struct Hit {
     ///   这条 Rc 化把「每条候选一次分配」也一并消掉了。
     caps: std::rc::Rc<Vec<Option<usize>>>,
     /// ⚠ **仍是 Vec<u8>** 而不是内联数组:候选是 **O(不同起点数)** 条,
-    ///   每条内联 `PRIO_MAX`(256)字节会让候选表**变大**(实测 10 万个起点
-    ///   ⇒ 多 25 MB),而候选**不是**热路径(热路径是每线程每步的 Split 分支)。
+    ///   每条内联 64 字节会让候选表**变大**(实测 10 万个起点 ⇒ 多 6 MB),
+    ///   而候选**不是**热路径(热路径是每线程每步的 Split 分支)。
     ///   ⇒ Thread 用内联数组(热路径),Hit 用 Vec(冷路径)。
     prio: Vec<u8>,
     /// 抵达顺序(同 `(start, prio)` 时后到者更完整)。
@@ -1284,20 +1260,17 @@ impl<'a> Vm<'a> {
                     // 这不是理论担忧:W-04 的基准实测 100 000 个 a 要 1.4 s
                     // (每字节成本随规模上涨 6 倍)。
                     //
-                    // **封顶不损语义**:① 交替的选择深度是**模式里的分支深度**,
-                    // 与输入长度无关 —— 封顶取 `PRIO_MAX` = `MAX_NEST`(256),
-                    // 即**模式可能有的最大分支深度**(推导见 `PRIO_MAX` 的文档
-                    // 注释):嵌套交替链深 d ⇒ d + 1 层括号 ⇒ d ≤ 255 ⇒ 通往最深
-                    // 判别位的路径 ≤ 256 格 ⇒ **判别位永远落在封顶内**;
-                    // ② 贪婪延伸靠的是「同起点时**后到者**更完整」这条**抵达
-                    // 顺序**规则(见 `Hit::better_than` 的第三键),它与路径长度
-                    // 无关 —— 所以路径打平之后仍由抵达顺序正确地选出最长的
-                    // 那次匹配。
+                    // **封顶不损语义**:① 交替的选择深度是**模式里的分支数**,
+                    // 与输入长度无关,64 绰绰有余(`a|ab`、`ab|a` 这类判别式
+                    // 只需 1~2 格);② 贪婪延伸靠的是「同起点时**后到者**更
+                    // 完整」这条**抵达顺序**规则(见 `Hit::better_than` 的
+                    // 第三键),它与路径长度无关 —— 所以路径打平之后仍由抵达
+                    // 顺序正确地选出最长的那次匹配。
                     // ⚠【N-026】这一段原先**每次分叉都要 3 次堆分配**
                     //   (2 × `prio` 的 `Vec` 克隆 + 1 × `caps` 的 `Vec` 克隆)。
                     //   而 `Split` 在「每线程每步」都会走到 ⇒ 分配次数 ∝ 线程数 × 步数。
                     //   ⇒ 现在:① `prio` 是**内联数组** ⇒ 克隆它只是**栈上拷
-                    //   `PRIO_MAX` 字节**(零分配);② `caps` 是 `Rc` ⇒ 克隆它只是
+                    //   64 字节**(零分配);② `caps` 是 `Rc` ⇒ 克隆它只是
                     //   **引用计数 +1**(零分配)。
                     #[cfg(test)]
                     {
@@ -1663,60 +1636,10 @@ impl<'a> Vm<'a> {
     }
 }
 
-/// 正则热路径的**确定性工作量计数**([SR-054])。
-///
-/// ⚠ 计量点收在**结构内部**:计数就在**唯一**那个物化点上加 ⇒ 「物化了几次」
-///   是实现事实,不是从外面猜的(语言核心册 §18.5.2 的三条硬要求:不用墙钟
-///   比值 / 计量点收在被测结构内部 / 带下界断言)。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RegexWorkCounters {
-    /// 主串 → `Vec<char>` 的**物化次数**。
-    ///
-    /// ⚠ [SR-054] 修复前 `RE_SEARCH` / `RE_FIND_ALL` / `RE_REPLACE` /
-    ///   `RE_SPLIT` 各**物化两次**(成员层一次 + `find` / `find_all` 内部一次)
-    ///   ⇒ 修复后**一次**。
-    pub subject_materializations: u64,
-}
-
-thread_local! {
-    /// **当前线程**的正则工作量计数(同 `wlwl_value::value_work_counters`
-    /// 的体例:进程级计数会被并行跑的其它测试污染 ⇒ 计数必须**按线程**)。
-    static REGEX_WORK: Cell<RegexWorkCounters> = const {
-        Cell::new(RegexWorkCounters {
-            subject_materializations: 0,
-        })
-    };
-}
-
-/// 读**当前线程**的正则工作量计数。**只给测试与基准读**。
-pub fn regex_work_counters() -> RegexWorkCounters {
-    REGEX_WORK.with(|c| c.get())
-}
-
-/// 清零**当前线程**的正则工作量计数。**只给测试与基准读**。
-pub fn reset_regex_work_counters() {
-    REGEX_WORK.with(|c| c.set(RegexWorkCounters::default()));
-}
-
-/// 主串 → `Vec<char>` 的**唯一**物化点([SR-054])。
-///
-/// ⚠ [SR-054] 修复前有**两个**物化点(成员层一次 + `find` / `find_all` 内部
-///   一次)⇒ 同一个主串被收了两遍。现在**只有这一个**。
-fn materialize_subject(text: &str) -> Vec<char> {
-    REGEX_WORK.with(|c| {
-        let mut w = c.get();
-        w.subject_materializations += 1;
-        c.set(w);
-    });
-    text.chars().collect()
-}
-
 /// leftmost-first 搜索的**第一个**匹配(整串匹配用 `anchored = true`)。
-///
-/// ⚠ [SR-054] 收 `&[char]`(主串**由调用方物化一次**)—— 此前本函数内部那次
-///   `text.chars().collect()` 与调用方那次**重了两遍**。
-pub fn find(prog: &Program, input: &[char], anchored: bool) -> Option<Captures> {
-    let mut vm = Vm::new(prog, input);
+pub fn find(prog: &Program, text: &str, anchored: bool) -> Option<Captures> {
+    let input: Vec<char> = text.chars().collect();
+    let mut vm = Vm::new(prog, &input);
     vm.run(anchored)
 }
 
@@ -1727,10 +1650,9 @@ pub fn find(prog: &Program, input: &[char], anchored: bool) -> Option<Captures> 
 /// 非空匹配取 `end`、空匹配取 `end + 1` ⇒ **紧贴前一个匹配的空匹配
 /// 自然被排除**(它的 `start` 落在门槛之前),而其余空匹配照常上报。
 /// 「推进一个码点」由 VM 继续扫输入天然完成。
-///
-/// ⚠ [SR-054] 收 `&[char]`(同 [`find`]:主串只物化一次)。
-pub fn find_all(prog: &Program, input: &[char]) -> Vec<Captures> {
-    let mut vm = Vm::new(prog, input);
+pub fn find_all(prog: &Program, text: &str) -> Vec<Captures> {
+    let input: Vec<char> = text.chars().collect();
+    let mut vm = Vm::new(prog, &input);
     vm.keep_all(); // 这一条要非重叠的一串 ⇒ 必须攒候选(按左端去重之后)
     vm.scan(false);
     vm.select_all()
@@ -2188,9 +2110,7 @@ pub fn re_test(host: &mut dyn StdHost, args: Vec<Value>) -> wlwl_error::WlwlResu
     }
     let prog = program_full_of(host, NAME, &args[0])?;
     let text = str_arg(host, NAME, "subject", &args, 1)?;
-    // ⚠ [SR-054] 主串**只物化一次**(计数见 `regex_work_counters`)。
-    let input = materialize_subject(text);
-    let hit = find(&prog, &input, true).is_some();
+    let hit = find(&prog, text, true).is_some();
     Ok(Outcome::normal(Value::Boolean(hit)))
 }
 
@@ -2223,10 +2143,8 @@ pub fn re_search(host: &mut dyn StdHost, args: Vec<Value>) -> wlwl_error::WlwlRe
     }
     let prog = program_of(host, NAME, &args[0])?;
     let text = str_arg(host, NAME, "subject", &args, 1)?;
-    // ⚠ [SR-054] 主串**只物化一次** —— 此前这里物化一次、`find` 内部又物化
-    //   一次(同一个主串收了两遍)。计数见 `regex_work_counters`。
-    let input = materialize_subject(text);
-    let out = match find(&prog, &input, false) {
+    let input: Vec<char> = text.chars().collect();
+    let out = match find(&prog, text, false) {
         Some(caps) => match_dict(&input, &caps, prog.group_count()),
         None => Value::Null,
     };
@@ -2244,9 +2162,8 @@ pub fn re_find_all(host: &mut dyn StdHost, args: Vec<Value>) -> wlwl_error::Wlwl
     }
     let prog = program_of(host, NAME, &args[0])?;
     let text = str_arg(host, NAME, "subject", &args, 1)?;
-    // ⚠ [SR-054] 主串**只物化一次**(计数见 `regex_work_counters`)。
-    let input = materialize_subject(text);
-    let items = find_all(&prog, &input)
+    let input: Vec<char> = text.chars().collect();
+    let items = find_all(&prog, text)
         .into_iter()
         .map(|caps| match_dict(&input, &caps, prog.group_count()))
         .collect();
@@ -2275,11 +2192,10 @@ pub fn re_replace(host: &mut dyn StdHost, args: Vec<Value>) -> wlwl_error::WlwlR
             ),
         ));
     }
-    // ⚠ [SR-054] 主串**只物化一次**(计数见 `regex_work_counters`)。
-    let input = materialize_subject(text);
+    let input: Vec<char> = text.chars().collect();
     let mut out = String::new();
     let mut cursor = 0usize;
-    for caps in find_all(&prog, &input) {
+    for caps in find_all(&prog, text) {
         let (lo, hi) = (caps.start(), caps.end());
         out.push_str(&slice(&input, cursor, lo));
         out.push_str(
@@ -2384,11 +2300,10 @@ pub fn re_split(host: &mut dyn StdHost, args: Vec<Value>) -> wlwl_error::WlwlRes
     }
     let prog = program_of(host, NAME, &args[0])?;
     let text = str_arg(host, NAME, "subject", &args, 1)?;
-    // ⚠ [SR-054] 主串**只物化一次**(计数见 `regex_work_counters`)。
-    let input = materialize_subject(text);
+    let input: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let mut cursor = 0usize;
-    for caps in find_all(&prog, &input) {
+    for caps in find_all(&prog, text) {
         let (lo, hi) = (caps.start(), caps.end());
         if hi == lo {
             continue; // 空匹配不做切分点
@@ -2429,9 +2344,8 @@ mod tests {
     /// 第二个实现交叉核对,不是自己抄自己。
     fn search(pat: &str, s: &str) -> Option<(String, usize, usize)> {
         let p = compile(pat).expect("compiles");
-        // ⚠ [SR-054] 主串**物化一次**,再交给 `find`。
+        let caps = find(&p, s, false)?;
         let input: Vec<char> = s.chars().collect();
-        let caps = find(&p, &input, false)?;
         Some((
             slice(&input, caps.start(), caps.end()),
             caps.start(),
@@ -2441,9 +2355,7 @@ mod tests {
 
     fn full(pat: &str, s: &str) -> bool {
         let p = compile_full(pat).expect("compiles");
-        // ⚠ [SR-054] 主串**物化一次**,再交给 `find`。
-        let input: Vec<char> = s.chars().collect();
-        find(&p, &input, true).is_some()
+        find(&p, s, true).is_some()
     }
 
     #[test]
@@ -2505,15 +2417,14 @@ mod tests {
     fn captures() {
         let p = compile("(a)(b)?").expect("compiles");
         let input: Vec<char> = "ac".chars().collect();
-        let caps = find(&p, &input, false).expect("matches");
+        let caps = find(&p, "ac", false).expect("matches");
         assert_eq!((caps.start(), caps.end()), (0, 1));
         assert_eq!(caps.group(1), Some((0, 1)));
         assert_eq!(caps.group(2), None, "an unmatched group is None, not empty");
         assert_eq!(slice(&input, 0, 1), "a");
 
         let p = compile("((a)(b))").expect("compiles");
-        let input: Vec<char> = "ab".chars().collect();
-        let caps = find(&p, &input, false).expect("matches");
+        let caps = find(&p, "ab", false).expect("matches");
         assert_eq!(caps.group(1), Some((0, 2)));
         assert_eq!(caps.group(2), Some((0, 1)));
         assert_eq!(caps.group(3), Some((1, 2)));
@@ -2523,21 +2434,23 @@ mod tests {
     #[test]
     fn find_all_and_the_empty_match_rule() {
         let p = compile("a*").expect("compiles");
-        let input: Vec<char> = "bab".chars().collect();
-        let all = find_all(&p, &input);
+        let all = find_all(&p, "bab");
         let spans: Vec<(usize, usize)> = all.iter().map(|c| (c.start(), c.end())).collect();
         // RE2/Go 规则:紧贴前一个匹配的空匹配**跳过**(§3.7.2-2)。
         // Python 的 finditer 在这里**不同**(它会报 (2,2)),所以这条不是抄 Python。
         assert_eq!(spans, vec![(0, 0), (1, 2), (3, 3)]);
 
         let p = compile("[0-9]+").expect("compiles");
-        let input: Vec<char> = "ab12cd345".chars().collect();
-        let all = find_all(&p, &input);
+        let all = find_all(&p, "ab12cd345");
         let texts: Vec<String> = all
             .iter()
-            .map(|c| slice(&input, c.start(), c.end()))
+            .map(|c| slice(&c_text("ab12cd345"), c.start(), c.end()))
             .collect();
         assert_eq!(texts, vec!["12", "345"]);
+    }
+
+    fn c_text(s: &str) -> Vec<char> {
+        s.chars().collect()
     }
 
     // ── 性能守卫(埋点在 `Vm` 上,见 `Probe`)────────────────────────────
@@ -2867,8 +2780,7 @@ mod tests {
         // 10 000 个 a 上**不匹配且立刻返回**。
         let p = compile("(a*)*b").expect("compiles");
         let text = "a".repeat(10_000);
-        let input: Vec<char> = text.chars().collect();
-        let caps = find(&p, &input, false);
+        let caps = find(&p, &text, false);
         assert!(caps.is_none(), "a*)*b cannot match a run of a's");
         // 指令数与输入长度**无关** —— 这是「线性」的可核对形状。
         assert!(
@@ -2891,8 +2803,7 @@ mod tests {
         // 真的拒了,而不是「能编译但慢」—— 用一个真的指数爆炸模式对比。
         let text = "a".repeat(30);
         let p = compile("(a*)*b").expect("compiles");
-        let input: Vec<char> = text.chars().collect();
-        assert!(find(&p, &input, false).is_none());
+        assert!(find(&p, &text, false).is_none());
     }
 
     #[test]
@@ -2944,9 +2855,8 @@ mod tests {
             "the full-match variant must be cached too"
         );
         // 两种语义都还得能用(缓存不是「只缓存了其中一半」)。
-        let probe: Vec<char> = "unit-cache-probe7q".chars().collect();
-        assert!(find(&first.search, &probe, false).is_some());
-        assert!(find(&first.full, &probe, true).is_some());
+        assert!(find(&first.search, "unit-cache-probe7q", false).is_some());
+        assert!(find(&first.full, "unit-cache-probe7q", true).is_some());
         assert_eq!(first.search.group_count(), 0);
     }
 

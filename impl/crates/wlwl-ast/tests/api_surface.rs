@@ -6,9 +6,7 @@
 //! whose code paths the P3-009 coverage run showed were still cold:
 //!
 //!   - `TypeExpr::display()` — round-trips the parser for snapshot
-//!     stability (Ident / Array / Generic arms). ⚠ [SR-028 · 2026-12-08]
-//!     这三条断言**翻转**过：原先钉的是尖括号形态，而语言核心册 §2.6
-//!     明文「容器类型用方括号，不用尖括号」⇒ 详见下面那组断言上方的说明。
+//!     stability (Ident / Array / Generic arms).
 //!   - `TypeExpr::span()`    — three match arms.
 //!   - `Expr::span()`        — 24 match arms (only `Literal` was
 //!     previously reached via the `expr_span` test in `src/lib.rs`).
@@ -246,30 +244,16 @@ fn type_expr_display_ident() {
     assert_eq!(ident("INTEGER").display(), "INTEGER");
 }
 
-// ⚠ [SR-028 · 2026-12-08] 下面四条断言**翻转**了：它们原先钉住
-// `TypeExpr::display()` 的**尖括号**形态（`ARRAY<INTEGER>`）。
-//
-// **为什么必须翻**：语言核心册 §2.6 第 1 条明文「**容器类型用方括号，不用
-// 尖括号**」，第 2 条更直接：「`DICT<STRING, INTEGER>` 是**响亮的语法错**
-// （`E0011: expected ')', got Gt`）…**本规范不承认这两种形式**」。
-// ⇒ 尖括号形态是**规范明文不承认**的文本；本文件自己的头部也写着
-// `display()` 的用途是「**round-trips the parser**」⇒ 尖括号形态**与该用途
-// 矛盾**（`wlwl-parser` 自己的注释记着同一个坑：尖括号再 parse 直接 `E0010`）。
-//
-// ⇒ `display()` 改用**方括号**（与解析器同形 ⇒ 可再解析），本文件的这四条
-// 断言随之改成方括号形态。**破坏性变更已申报**（`CHANGELOG.md` 的
-// `[Unreleased]` 段）。
-
 #[test]
 fn type_expr_display_array() {
-    assert_eq!(array_of(ident("INTEGER")).display(), "ARRAY[INTEGER]");
+    assert_eq!(array_of(ident("INTEGER")).display(), "ARRAY<INTEGER>");
 }
 
 #[test]
 fn type_expr_display_generic_two_args() {
     assert_eq!(
         generic("DICT", vec![ident("STRING"), ident("INTEGER")]).display(),
-        "DICT[STRING, INTEGER]"
+        "DICT<STRING, INTEGER>"
     );
 }
 
@@ -277,7 +261,7 @@ fn type_expr_display_generic_two_args() {
 fn type_expr_display_generic_one_arg() {
     assert_eq!(
         generic("OK", vec![ident("INTEGER")]).display(),
-        "OK[INTEGER]"
+        "OK<INTEGER>"
     );
 }
 
@@ -287,7 +271,7 @@ fn type_expr_display_nested() {
         "OK",
         vec![generic("DICT", vec![ident("STRING"), ident("INTEGER")])],
     ));
-    assert_eq!(t.display(), "ARRAY[OK[DICT[STRING, INTEGER]]]");
+    assert_eq!(t.display(), "ARRAY<OK<DICT<STRING, INTEGER>>>");
 }
 
 // ---- TypeAnnotation::new ----

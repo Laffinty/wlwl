@@ -111,19 +111,10 @@ fn lsp_handshake_diagnostics_and_clean_exit() {
     assert!(status.success(), "exit status: {:?}", status);
 }
 
-/// 只有 `initialize` + `exit` 的最小会话也必须收场(编辑器探测可用性时
-/// 就是这么发的)。
-///
-/// ⚠ [SR-057 · 2026-12-08] **退出码改了**:此前这条断言写的是
-///   `child.wait().unwrap().success()` —— 那**把缺陷锁成了契约**
-///   (未 `shutdown` 就 `exit` 也返回成功码 0)。
-///   LSP 3.17 · Exit Notification 明写:「先收到过 `shutdown` ⇒ `0`;
-///   否则 ⇒ `1`」⇒ 这条会话**没有** `shutdown` ⇒ 退出码是 **1**。
-///   ⇒ 断言改成 `code == 1`,并把「服务能力没坏」单独钉住(仍然答了
-///   `initialize`、仍然不再吐帧)。
-///   ⚠ 契约在 `impl/crates/wlwl-cli/tests/sr057_lsp_exit_contract.rs`。
+/// 只有 `initialize` + `exit` 的最小会话也必须干净收场(编辑器探测
+/// 可用性时就是这么发的)。
 #[test]
-fn a_minimal_session_without_shutdown_exits_with_the_lsp_error_code() {
+fn a_minimal_session_exits_cleanly() {
     let mut child = Command::new(wlwl_exe())
         .arg("lsp")
         .stdin(Stdio::piped())
@@ -144,13 +135,5 @@ fn a_minimal_session_without_shutdown_exits_with_the_lsp_error_code() {
     let first = read_frame(&mut stdout).expect("initialize response");
     assert!(first.contains("\"capabilities\""));
     assert!(read_frame(&mut stdout).is_none());
-    // ⚠ [SR-057] 未 `shutdown` 的 `exit` ⇒ LSP 规定的**错误码 1**。
-    let status = child.wait().unwrap();
-    assert_eq!(
-        status.code(),
-        Some(1),
-        "an `exit` without a preceding `shutdown` must exit with the LSP error code 1 \
-         (SR-057), got {:?}",
-        status.code()
-    );
+    assert!(child.wait().unwrap().success());
 }

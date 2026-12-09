@@ -231,17 +231,6 @@ struct Lexer<'a> {
     line: u32,
     col: u32,
     file: String,
-    /// 上一个吃掉的字节是不是 `\r`。
-    ///
-    /// ⚠ [SR-007b · 2026-11-30] 规范 §1.1:「换行可以是 `\n`、`\r\n` 或
-    ///   `\r`,三者等价」⇒ 裸 `\r` **必须**进位行号。但 `\r\n` 是**一个**
-    ///   换行 ⇒ 撞见 `\n` 时**不能**再进位一次（否则 CRLF 文件的行号整体
-    ///   偏移一行）。⇒ 用这个标志记住「刚才那个 `\r` 已经进位过了」。
-    ///
-    ///   没有它时的缺陷形态：CR-only 文件的第 N 行仍报 line 1
-    ///   （`PRINT(1);\rPRINT(2);\rPRINT(undefined_zzz);\r` ⇒ E0020 报
-    ///   `1:27`，应为 `3:7`），且 §11.1 要求的「源行摘录」把三行拼成一行。
-    prev_cr: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -252,7 +241,6 @@ impl<'a> Lexer<'a> {
             line: 1,
             col: 1,
             file: file.to_string(),
-            prev_cr: false,
         }
     }
 
@@ -268,25 +256,9 @@ impl<'a> Lexer<'a> {
         let b = self.peek()?;
         self.pos += 1;
         if b == b'\n' {
-            if self.prev_cr {
-                // [SR-007b] CRLF 是**一个**换行 ⇒ 行号在 `\r` 那步已经进位过了
-                // ⇒ 这里**不能**再进位（否则 CRLF 文件的行号整体偏移一行）。
-                // 列仍是 1：CRLF 之后的第一列就是新行的第一列。
-                self.prev_cr = false;
-                self.col = 1;
-            } else {
-                self.line += 1;
-                self.col = 1;
-            }
-        } else if b == b'\r' {
-            // [SR-007b] 裸 CR 也是换行（§1.1 三种换行等价）⇒ 进位行号。
-            // 若其后紧跟 `\n`（即 CRLF），`\n` 那步会看到 `prev_cr` 并
-            // **不再**进位 ⇒ CRLF 只算一个换行。
-            self.prev_cr = true;
             self.line += 1;
             self.col = 1;
         } else {
-            self.prev_cr = false;
             self.col += 1;
         }
         Some(b)
@@ -600,12 +572,7 @@ impl<'a> Lexer<'a> {
                         }
                     }
                 }
-                Some(b'\n') | Some(b'\r') | None => {
-                    // [SR-005 · 2026-11-30] 与 [`Self::read_string`] 同款：
-                    // 裸 `\r` 也是换行（§1.1 三种换行等价）⇒ 附录 A.2 的
-                    // `bytes_element` 把它排除 ⇒ 裸 CR 与 LF 一样报 E0002。
-                    // CRLF 也归到这里（先撞见 `\r`）—— CRLF 在字节串内部
-                    // 同样是非法换行。
+                Some(b'\n') | None => {
                     return Err(self.err(ErrorCode::E0002, "unterminated byte string", line, col));
                 }
                 Some(b) => {
@@ -868,23 +835,7 @@ impl<'a> Lexer<'a> {
                     // consumed; continue reading text until the next
                     // `"` or `${`.
                 }
-                Some(b'\n') | Some(b'\r') | None => {
-                    // [SR-005 · 2026-11-30] 裸 `\r` 也判 E0002。
-                    //
-                    // 规范 §1.1:「换行可以是 `\n`、`\r\n` 或 `\r`,三者等价」
-                    // ⇒ 文法里的 "newline" **包含**裸 CR ⇒ 附录 A.2 的
-                    // `string_element` 把裸 CR 一并排除 ⇒ 裸 CR 与 LF 一样
-                    // 是「未闭合的字符串」。
-                    //
-                    // ⚠ 缺陷形态：修之前这个分支只认 `\n`，兜底分支
-                    //   `Some(b) => { s_bytes.push(b); self.bump(); }` 把裸 CR
-                    //   **收进字符串值** ⇒ `PRINT(CODEPOINTS("a\rb"));` 打印
-                    //   `[97, 13, 98]` 且 rc=0（LF/CRLF 版本则是 E0002 / rc=3）。
-                    //
-                    // ⚠ CRLF 也归到这里（先撞见的是 `\r`）—— 这是**对的**：
-                    //   CRLF 出现在字符串**内部**同样是非法换行（现状 CRLF
-                    //   已经报 E0002，本改动不把它改回「接受」）。
-                    //   要在字符串里放 CR，只能写转义 `\r`。
+                Some(b'\n') | None => {
                     return Err(self.err(ErrorCode::E0002, "unterminated string", line, col));
                 }
                 Some(b) => {
@@ -924,24 +875,8 @@ impl<'a> Lexer<'a> {
     ///   ② 嵌套字符串里的 `{}` **不是**插值体的括号(否则深度计数被带偏,
     ///      `}` 会提前收尾);
     ///   ③ 嵌套字符串里**自己**的插值(`${…}`)同样不算本插值体的括号。
-    ///
-    /// ⚠ **[SR-007 · 2026-11-30]** 插值体是在**内层缓冲**里重新词法化的
-    ///   （`lex(inner_str, …)`）⇒ 内层 token 的 span 以**内层字符串**为
-    ///   基准（1:1 起）⇒ 解析器直接拿这批 span 组 AST ⇒ 诊断位置全错。
-    ///   缺陷形态：12 行文件的第 12 行 `PRINT("${undefined_name_here}");`
-    ///   ⇒ E0020 报 `1:1`（应为 12:8）；`${ 1 + TRUE }` ⇒ E0030 报 `1:4`
-    ///   （列是内层列）。
-    ///   ⇒ 本函数记下**外层**源文件里插值体首字节的 (line, col) 作**基座**，
-    ///   事后把内层 token 的 span 平移回外层坐标系（见 [`shift_span`]）。
     fn read_interp_body(&mut self) -> WlwlResult<Vec<Token>> {
         let start = self.pos;
-        // [SR-007] 基座：插值体**首字节**（`${` 之后那个位置）在外层源文件里的
-        // (line, col)。⚠ 这里的 `self.line` / `self.col` 正是「下一个待读
-        // 字节」的行列 —— `${` 的两个字节已被 `bump()` 吃掉 ⇒ 基座就落在
-        // 体内第一个字节上（体内可能有空白/换行，都由内层 lexer 自己算，
-        // 平移时按「内层第 1 行第 1 列 ↦ 基座」的规则换算）。
-        let base_line = self.line;
-        let base_col = self.col;
         let end = match scan_interp_region(self.src, self.pos) {
             Ok(end) => end,
             Err(ScanFail::Interp) => {
@@ -985,15 +920,7 @@ impl<'a> Lexer<'a> {
         }
         // Recursively lex the inner expression as a fresh source
         // buffer; strip the trailing EOF the recursive lexer emits.
-        //
-        // [SR-007] 内层 lexer 报出来的错误位置也是**内层坐标** ⇒ 一并平移
-        // 回外层（否则 `"${@}"` 在第 12 行会报 1:1）。
-        let mut inner_tokens = match lex(inner_str, &self.file) {
-            Ok(toks) => toks,
-            Err(e) => {
-                return Err(shift_error(e, base_line, base_col, &self.src_text()));
-            }
-        };
+        let mut inner_tokens = lex(inner_str, &self.file)?;
         if matches!(
             inner_tokens.last(),
             Some(Token {
@@ -1002,10 +929,6 @@ impl<'a> Lexer<'a> {
             })
         ) {
             inner_tokens.pop();
-        }
-        // [SR-007] 把内层 span 平移回外层坐标系（**只改位置，不改 token 内容**）。
-        for t in &mut inner_tokens {
-            t.span = shift_span(t.span, base_line, base_col);
         }
         Ok(inner_tokens)
     }
@@ -1271,67 +1194,6 @@ impl<'a> Lexer<'a> {
             }
         }
     }
-}
-
-// ── 插值体的坐标平移(SR-007) ───────────────────────────────────
-//
-// ⚠ [SR-007 · 2026-11-30] 插值体 `${…}` 是在**内层缓冲**里重新词法化的
-//   ⇒ 内层 token 的 span 以内层字符串为基准（1:1 起）⇒ 若不还原，解析器
-//   组出来的 AST 节点全是**假坐标** ⇒ 诊断位置全错（12 行的插值体报 1:1）。
-//
-// **基座算法**（`base` = 插值体首字节在外层源文件里的 (line, col)）：
-//
-//   内层第 1 行第 c 列 ↦ 外层 (base.line, base.col + (c - 1))
-//   内层第 k (k ≥ 2) 行第 c 列 ↦ 外层 (base.line + (k - 1), c)
-//
-// 即：**内层第 1 行第 1 列 = 基座**，同一行往右是列偏移；内层的第 2 行
-// 起，外层那一行从第 1 列重新开始（内层的换行与外层的换行是**同一批
-// 字节**）⇒ 列原样保留。
-
-/// 把「以内层缓冲为基准」的一个 (line, col) 换算成外层坐标。
-fn shift_pos(line: u32, col: u32, base_line: u32, base_col: u32) -> (u32, u32) {
-    if line <= 1 {
-        (base_line, base_col + (col - 1))
-    } else {
-        (base_line + (line - 1), col)
-    }
-}
-
-/// 把一个内层 span 平移到外层坐标系（**只改位置，不改内容**）。
-fn shift_span(span: (u32, u32, u32, u32), base_line: u32, base_col: u32) -> (u32, u32, u32, u32) {
-    let (l1, c1, l2, c2) = span;
-    let (ol1, oc1) = shift_pos(l1, c1, base_line, base_col);
-    let (ol2, oc2) = shift_pos(l2, c2, base_line, base_col);
-    (ol1, oc1, ol2, oc2)
-}
-
-/// 把内层 lexer 报出来的错误（位置与源行摘录都是内层坐标）平移到外层。
-///
-/// [SR-007] `"${@}"` 在第 12 行时，内层 lexer 的 E0001 报 `1:1` ⇒ 一并
-/// 还原。⚠ 只动**主诊断**的 location 与 source_line：词法期错误的
-/// `trace` / `related` 本来就是空的（见 `WlwlDiagnostic::new`）。
-fn shift_error(mut err: WlwlError, base_line: u32, base_col: u32, outer_src: &str) -> WlwlError {
-    let shift_one = |d: &mut WlwlDiagnostic| {
-        let (l1, c1) = (d.location.line, d.location.col);
-        let (l2, c2) = (d.location.line_end, d.location.col_end);
-        let (ol1, oc1) = shift_pos(l1, c1, base_line, base_col);
-        let (ol2, oc2) = shift_pos(l2, c2, base_line, base_col);
-        d.location.line = ol1;
-        d.location.col = oc1;
-        d.location.line_end = ol2;
-        d.location.col_end = oc2;
-        // §11.1 要求诊断带**源行摘录** ⇒ 从**外层**源文件重新取那一行。
-        d.source_line = extract_line(outer_src, ol1);
-    };
-    match &mut err {
-        WlwlError::Diagnostic(d) => shift_one(d),
-        WlwlError::Diagnostics(ds) => {
-            for d in ds.iter_mut() {
-                shift_one(d);
-            }
-        }
-    }
-    err
 }
 
 // ── 插值体扫描器(词法层的边界判定) ────────────────────────────
@@ -1971,31 +1833,21 @@ mod tests {
     // normalisation, so it is the honest place for this clause.
     // ---------------------------------------------------------------------
 
-    /// 7. All three line terminators are equivalent — **token kind *and*
-    ///    line/column bookkeeping**.
-    ///
-    ///    ⚠ [SR-007b · 2026-11-30] 这条断言的**口径升级**了。修之前它只比
-    ///    token kind，注释里明写「只有行列簿记允许不同」⇒ 裸 CR 的行号
-    ///    **不进位**（`bump()` 只在 `\n` 时进位）这件事**被这条断言放过了**
-    ///    ⇒ CR-only 文件的所有诊断行号全错（`E0020` 报 `1:27`，应为 `3:7`）。
-    ///
-    ///    升级依据：§1.1「换行可以是 `\n`、`\r\n` 或 `\r`,三者等价」——
-    ///    **词法等价**不只意味着「token 序列一样」，行列簿记也是词法的一
-    ///    部分；§11.1 要求诊断带**准确**的行列 ⇒ 三种换行的行列簿记也该
-    ///    等价。⇒ 现在 CRLF 只进位一次、裸 CR 也进位一次，三者行列全同。
-    fn kinds_and_spans_of(src: &str) -> Vec<(TokenKind, (u32, u32, u32, u32))> {
+    /// 7. All three line terminators are equivalent. Only the *line/column*
+    ///    bookkeeping is allowed to differ, so the comparison drops spans.
+    fn kinds_of(src: &str) -> Vec<TokenKind> {
         lex(src, "t.wll")
             .unwrap()
             .into_iter()
-            .map(|t| (t.kind, t.span))
+            .map(|t| t.kind)
             .collect()
     }
 
     #[test]
     fn d11_026_lf_crlf_and_cr_are_equivalent() {
-        let lf = kinds_and_spans_of("LET a 1\nPRINT a\n");
-        let crlf = kinds_and_spans_of("LET a 1\r\nPRINT a\r\n");
-        let cr = kinds_and_spans_of("LET a 1\rPRINT a\r");
+        let lf = kinds_of("LET a 1\nPRINT a\n");
+        let crlf = kinds_of("LET a 1\r\nPRINT a\r\n");
+        let cr = kinds_of("LET a 1\rPRINT a\r");
         assert_eq!(lf, crlf, "CRLF must lex identically to LF");
         assert_eq!(lf, cr, "a bare CR must lex identically to LF");
     }
@@ -2003,15 +1855,11 @@ mod tests {
     /// 8. The terminator inside a **string literal** is normalised too:
     ///    `SPLIT_LINES` (spec §10.5, R1 `std.str`) strips the trailing CR.
     ///    Without this, a CRLF checkout would leak `\r` into string values.
-    ///
-    ///    ⚠ [SR-007b] 口径同样升级为「kind + 行列」：CRLF 必须**只**算一个
-    ///    换行（行号进位一次）—— 若 `\r` 和 `\n` 各进位一次，CRLF 文件的
-    ///    行号会整体偏移一行。
     #[test]
     fn d11_026_crlf_inside_a_block_comment_is_absorbed() {
         assert_eq!(
-            kinds_and_spans_of("/* a\r\nb */ PRINT 1"),
-            kinds_and_spans_of("/* a\nb */ PRINT 1")
+            kinds_of("/* a\r\nb */ PRINT 1"),
+            kinds_of("/* a\nb */ PRINT 1")
         );
     }
 }

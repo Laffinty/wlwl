@@ -53,18 +53,7 @@ pub struct Server {
     docs: HashMap<String, Doc>,
     /// 根作用域符号表:`名字 -> (行, 列)`。定位用,不含类型。
     symbols: HashMap<String, Vec<(u32, u32)>>,
-    /// 收到过 `shutdown` **请求**了吗?
-    ///
-    /// ⚠ [SR-057] 它与 `exit_requested` **必须分开**:LSP 规范的退出码判据是
-    ///   「`exit` 之前有没有收到过 `shutdown`」—— 两者合成一个标志就答不了
-    ///   「未 `shutdown` 就 `exit`」这一问(那正是 SR-057 的缺陷)。
     shutdown_requested: bool,
-    /// 收到过 `exit` **通知**了吗?
-    ///
-    /// ⚠ [SR-057] 此前 `exit` 与 `shutdown` 共用 `shutdown_requested` ⇒
-    ///   「没收到过 `shutdown`」这件事**根本没法表达** ⇒ `exit` 只能走
-    ///   「成功退出」那一条路。
-    exit_requested: bool,
 }
 
 impl Default for Server {
@@ -79,73 +68,28 @@ impl Server {
             docs: HashMap::new(),
             symbols: HashMap::new(),
             shutdown_requested: false,
-            exit_requested: false,
         }
     }
 
     /// stdio 主循环。`initialize` 之后的 `exit` 结束。
-    ///
-    /// ⚠ [SR-057] **退出码按 LSP 规范取**:`exit` 之前收到过 `shutdown`
-    ///   ⇒ `0`;否则 ⇒ `1`(见 [`Server::run`] 里那段注释与
-    ///   `impl/crates/wlwl-cli/tests/sr057_lsp_exit_contract.rs`)。
     pub fn run() -> ExitCode {
         let stdin = std::io::stdin();
         let mut reader = stdin.lock();
         let stdout = std::io::stdout();
         let mut writer = stdout.lock();
         let mut server = Server::new();
-        loop {
-            match read_frame(&mut reader) {
-                FrameRead::Frame(payload) => {
-                    for out in server.handle(&payload) {
-                        if write_frame(&mut writer, &out).is_err() {
-                            // 管道断了(客户端退出)—— 不是错误,静默收工。
-                            return ExitCode::SUCCESS;
-                        }
-                    }
-                    // ⚠ [SR-057] `exit` 的退出码按 **LSP 规范**取:
-                    //   「先收到过 `shutdown` ⇒ 成功(0);否则 ⇒ 错误(1)」
-                    //   (LSP 3.17 · Exit Notification)。
-                    //   ⚠ 此前 `exit` 与 `shutdown` 共用一个标志 ⇒ 「没收到过
-                    //   `shutdown`」**没法表达** ⇒ 未 `shutdown` 的 `exit`
-                    //   也返回成功码(那正是 SR-057 的缺陷)。
-                    //   ⚠ **§11.4 的口径**:退出码 `1` = 「程序不对」——
-                    //   客户端**没按 LSP 的生命周期走**(没 `shutdown` 就
-                    //   `exit`)⇒ 那是**客户端**的程序不对,不是 wlwl 自己
-                    //   解析失败(那是 `3`)。§11.4 的判据是「诊断码」,此处
-                    //   没有语言诊断 ⇒ 归 `1`(与「命令行用法错误」的 `2`
-                    //   区分开:那一条讲的是 wlwl 自己的命令行)。
-                    if server.exit_requested {
-                        return if server.shutdown_requested {
-                            ExitCode::SUCCESS
-                        } else {
-                            ExitCode::from(1)
-                        };
-                    }
-                    if server.shutdown_requested {
-                        return ExitCode::SUCCESS;
-                    }
-                }
-                FrameRead::Eof => return ExitCode::SUCCESS,
-                FrameRead::Violation(reason) => {
-                    // ⚠ [SR-056 · 2026-12-07] **畸形帧不得把进程 abort 掉**
-                    //   (语言核心册 §11「失败可见」:进程死 = 诊断随之丢失)。
-                    //   ⇒ 走 LSP 既有的 `window/logMessage` 通道把原因报出去,
-                    //   然后**终止这条连接**;退出码 = 3(§11.4「读不出来的文本」)。
-                    //   ⚠ **不新增 E/W 诊断码**:`window/logMessage` 是 LSP 的
-                    //   **传输层**通道,不是语言诊断 ⇒ 不进码表。
-                    let out = notification(
-                        "window/logMessage",
-                        json!({ "type": 1, "message": format!("wlwl lsp: {reason}") }),
-                    );
-                    for line in out {
-                        // 客户端可能已经走了 —— 写不出去也不能 panic。
-                        let _ = write_frame(&mut writer, &line);
-                    }
-                    return ExitCode::from(3);
+        while let Some(payload) = read_frame(&mut reader) {
+            for out in server.handle(&payload) {
+                if write_frame(&mut writer, &out).is_err() {
+                    // 管道断了(客户端退出)—— 不是错误,静默收工。
+                    return ExitCode::SUCCESS;
                 }
             }
+            if server.shutdown_requested {
+                return ExitCode::SUCCESS;
+            }
         }
+        ExitCode::SUCCESS
     }
 
     /// 处理一条 JSON-RPC 消息,返回**要发出的**帧(响应 + 通知)。
@@ -185,11 +129,7 @@ impl Server {
                 response(id, Value::Null)
             }
             "exit" => {
-                // ⚠ [SR-057] `exit` **不**置 `shutdown_requested` ——
-                //   它是「客户端要求进程退出」,与「客户端已经走过
-                //   `shutdown`」是**两件事**;合成一个标志就答不了
-                //   「未 `shutdown` 就 `exit`」这一问。
-                self.exit_requested = true;
+                self.shutdown_requested = true;
                 Vec::new()
             }
             "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didSave" => {
@@ -236,15 +176,10 @@ impl Server {
                     diags.push(warning_to_diagnostic(w, &path.to_string_lossy()));
                 }
                 // **lint 这一路也要走**:`run_file` 报的 `W0010` / `W0011` /
-                // `W0012` 来自 `wlwl_parser::lint`,不是
+                // `W0012` / `W0001` 来自 `wlwl_parser::lint`,不是
                 // `parse_with_warnings`。漏掉它,LSP 的划线就会比
                 // `wlwl check` 少 —— 那正是「同一份口径」这句话最不能
                 // 破的地方。
-                // ⚠ [SR-038 同族 · 2026-12-06] 原注把 `W0001` 也列在这里 ——
-                // 与实现不符:`lint` **不发** `W0001`;它来自下面
-                // `collect_static_diagnostics` 里的**清单体检**(`load_features`:
-                // 清单不可用 / `[features]` 未知键 / 值形状非法,位置 `0:0`),
-                // 那一条 LSP 本来就走 ⇒ 口径不缺,只是出处写错了。
                 for w in wlwl_parser::lint(&ast) {
                     diags.push(warning_to_diagnostic(&w, &path.to_string_lossy()));
                 }
@@ -852,112 +787,28 @@ pub fn path_to_uri(path: &Path) -> String {
 
 // ── 线协议收发 ────────────────────────────────────────────────
 
-/// **帧载荷上限**(字节)。
-///
-/// ⚠ [SR-056 · 2026-12-07] 此前 `read_frame` 按 `Content-Length` **无上限**分配
-///   (`vec![0u8; len]`)⇒ 畸形头声明一个巨量长度就能把进程**直接 abort**
-///   (allocator abort,不是 panic)⇒ §11「失败可见」被破坏(诊断随进程一起没了)。
-///   ⇒ 帧上限取 **16 MiB**(与 `std.fs` 侧 `READ_BYTES` 的量级体例一致)。
-pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
-
-/// **头部行上限**(字节)。
-///
-/// LSP 的头是 ASCII 的 `Key: Value`(`Content-Length` / `Content-Type`)⇒ 8 KiB
-/// 绰绰有余;超长 ⇒ 畸形客户端 ⇒ 记诊断 + 终止连接(不再无上限地读一行)。
-pub const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
-
-/// `read_frame` 的三种结局。
-#[derive(Debug)]
-enum FrameRead {
-    /// 正常读到一帧载荷。
-    Frame(String),
-    /// 对端正常关闭(EOF)。
-    Eof,
-    /// **协议违例**(超限 / 头非法 / 载荷不是 UTF-8)⇒ 记诊断 + 终止连接。
-    Violation(String),
-}
-
 /// 读一帧:`Content-Length` 头 + 空行 + 载荷。头的大小写不敏感。
-///
-/// ⚠ [SR-056 · 2026-12-07] 三处**无上限**读取已收口:
-///   ① 头行 —— `read_line` 对行长**无上限** ⇒ 改用 [`read_line_bounded`];
-///   ② 载荷长度 —— `Content-Length` **先**与 [`MAX_FRAME_BYTES`] 比,超限**在分配
-///      之前**就返回违例(分配完再报错,那正是 abort 的成因);
-///   ③ 载荷不是合法 UTF-8 ⇒ 同样按违例处理(此前是**静默**当作 EOF 收工,
-///      等于「畸形输入 = 静默成功」)。
-fn read_frame(reader: &mut impl BufRead) -> FrameRead {
+fn read_frame(reader: &mut impl BufRead) -> Option<String> {
     let mut len: Option<usize> = None;
     loop {
-        let line = match read_line_bounded(reader, MAX_HEADER_LINE_BYTES) {
-            Ok(Some(l)) => l,
-            // EOF:对端关了(连半行都没有)。
-            Ok(None) => return FrameRead::Eof,
-            Err(reason) => return FrameRead::Violation(reason),
-        };
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break; // 空行 = 头结束
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
-                match v.trim().parse::<usize>() {
-                    Ok(n) => len = Some(n),
-                    Err(_) => {
-                        return FrameRead::Violation(format!(
-                            "Content-Length 不是整数: {:?}",
-                            v.trim()
-                        ));
-                    }
-                }
+                len = v.trim().parse().ok();
             }
         }
     }
-    let Some(len) = len else {
-        return FrameRead::Violation("帧头里没有 Content-Length".into());
-    };
-    // ⚠ **先判上限,再分配** —— 这一行的位置就是「不 abort」的全部。
-    if len > MAX_FRAME_BYTES {
-        return FrameRead::Violation(format!(
-            "Content-Length {len} 超过帧上限 {MAX_FRAME_BYTES} 字节"
-        ));
-    }
+    let len = len?;
     let mut buf = vec![0u8; len];
-    if reader.read_exact(&mut buf).is_err() {
-        return FrameRead::Violation(format!("载荷不足 {len} 字节(对端提前关闭)"));
-    }
-    match String::from_utf8(buf) {
-        Ok(s) => FrameRead::Frame(s),
-        Err(_) => FrameRead::Violation("载荷不是合法 UTF-8".into()),
-    }
-}
-
-/// 读**一行**,长度上限 `limit` 字节。
-///
-/// ⚠ 不能用 `BufRead::read_line`:它对行长**无上限** ⇒ 一个不发换行的客户端
-///   能把内存吃光。⇒ 逐字节读,超限即报错(交由调用方记诊断 + 终止连接)。
-fn read_line_bounded(reader: &mut impl BufRead, limit: usize) -> Result<Option<String>, String> {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        let n = reader
-            .read(&mut byte)
-            .map_err(|e| format!("读帧头失败: {e}"))?;
-        if n == 0 {
-            // EOF:没有换行结尾的残余也算一行(客户端可能只发了半行)。
-            if buf.is_empty() {
-                return Ok(None);
-            }
-            break;
-        }
-        buf.push(byte[0]);
-        if byte[0] == b'\n' {
-            break;
-        }
-        if buf.len() > limit {
-            return Err(format!("帧头行超过 {limit} 字节上限"));
-        }
-    }
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    reader.read_exact(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
 }
 
 fn write_frame(writer: &mut impl Write, payload: &str) -> std::io::Result<()> {
@@ -1289,58 +1140,7 @@ mod tests {
         assert!(text.starts_with("Content-Length: 7\r\n\r\n"));
         // 读回来:BufReader 需要一个 `Read`,`&[u8]` 自己就是 `Read`。
         let mut cursor = std::io::BufReader::new(text.as_bytes());
-        match read_frame(&mut cursor) {
-            FrameRead::Frame(s) => assert_eq!(s, r#"{"a":1}"#),
-            other => panic!("expected a frame, got {other:?}"),
-        }
-        match read_frame(&mut cursor) {
-            FrameRead::Eof => {}
-            other => panic!("EOF must end the loop, got {other:?}"),
-        }
-    }
-
-    // ── [SR-056 · 2026-12-07] 帧上限与畸形输入的**可见**失败 ──────────────
-
-    /// 超大的 `Content-Length` ⇒ **违例**(在分配之前就被挡住)。
-    #[test]
-    fn an_oversized_content_length_is_a_violation_not_an_allocation() {
-        let head = format!("Content-Length: {}\r\n\r\n", MAX_FRAME_BYTES + 1);
-        let mut cursor = std::io::BufReader::new(head.as_bytes());
-        match read_frame(&mut cursor) {
-            FrameRead::Violation(reason) => {
-                assert!(reason.contains("超过帧上限"), "reason: {reason}");
-            }
-            other => panic!("expected a violation, got {other:?}"),
-        }
-    }
-
-    /// 帧头行无上限 ⇒ 超长行也是违例(而不是把内存吃光)。
-    #[test]
-    fn an_oversized_header_line_is_a_violation() {
-        let mut head = String::from("X-Filler: ");
-        head.push_str(&"a".repeat(MAX_HEADER_LINE_BYTES + 16));
-        head.push_str("\r\n\r\n");
-        let mut cursor = std::io::BufReader::new(head.as_bytes());
-        match read_frame(&mut cursor) {
-            FrameRead::Violation(reason) => {
-                assert!(reason.contains("帧头行"), "reason: {reason}");
-            }
-            other => panic!("expected a violation, got {other:?}"),
-        }
-    }
-
-    /// 缺 `Content-Length` / 长度不是整数 / 载荷不是 UTF-8 ⇒ 都是**可见**的违例
-    /// (此前是静默当作 EOF 收工 ⇒ 「畸形输入 = 静默成功」)。
-    #[test]
-    fn malformed_headers_are_visible_violations() {
-        let mut cursor = std::io::BufReader::new(&b"X-Foo: 1\r\n\r\n"[..]);
-        assert!(matches!(read_frame(&mut cursor), FrameRead::Violation(_)));
-
-        let mut cursor = std::io::BufReader::new(&b"Content-Length: abc\r\n\r\n"[..]);
-        assert!(matches!(read_frame(&mut cursor), FrameRead::Violation(_)));
-
-        // 长度合法但载荷不是 UTF-8。
-        let mut cursor = std::io::BufReader::new(&b"Content-Length: 2\r\n\r\n\xff\xfe"[..]);
-        assert!(matches!(read_frame(&mut cursor), FrameRead::Violation(_)));
+        assert_eq!(read_frame(&mut cursor).as_deref(), Some(r#"{"a":1}"#));
+        assert!(read_frame(&mut cursor).is_none(), "EOF must end the loop");
     }
 }

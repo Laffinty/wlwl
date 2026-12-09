@@ -1,528 +1,3 @@
-## [Unreleased] — 静态审计处置批（P0 三条全清 + P1 十五条修复 + P2 已修 33 条）
-
-> ⚠ 本段是**未发布**的修复批（版本号未定；发版时由业主定版号并同步
-> `impl/Cargo.toml`，本段届时改名）。输入 = 静态审计报告
-> [`docs/plan/wlwl-v0.12.1-static-review-20261128.md`](docs/plan/wlwl-v0.12.1-static-review-20261128.md)
-> 的 **SR-001**（P0）。**最新一段 = §二十**（CI `cargo doc` 门禁的根因查到了并修掉）；**上一段 = §十九**（SR-022 / 023 / 028 / 031，主控亲手做）。
-
-### 一、修复：移除闭包/任务体的「捕获单元格升级」，恢复 §3.3 可变性语义
-
-**缺陷**（静态读码 + 动态复现双证）：`invoke_closure`（Value::Closure 的唯一执行
-漏斗）在**每次调用**时把捕获环境**全部单元格**升级为可变，且标志写在**共享的
-`Rc` cell** 上 ⇒ 调用**任意**函数后，调用方作用域的**全部不可变绑定**变可写、
-`SET` 不再报 `E0024`。核实发现升级点共**两处**（第二处在 `run_task_segments`
-首跑分支——分段任务体不经漏斗，自带一份同款升级）。
-
-**对照**：v1.0.4 语言册 §3.3（可变性「一经设定不再改变」）与一致性册 X-13 的
-登记读数（「可变性建绑定时定、永不变」）正面冲突；`wlwl-value` 的文档注释明写
-该规则「removed from v0.6（deemed too magical）」——eval 侧两处是**残留副本**。
-
-**动态复现（修复前，debug 二进制实测）**：
-
-| 用例 | 规范期望（§3.3/§3.4） | 修复前实测 |
-|---|---|---|
-| `LET(x,1); LET(f,FUN((),x)); LET(_,f()); SET(x,2)` | `E0024` / exit 1 | **打印 `2` / exit 0** |
-| SPAWN 任务体同型（`SET` 捕获不可变绑定） | `E0024` / exit 1 | **打印 `2` / exit 0** |
-| 不经调用直接 `SET`（对照） | `E0024` / exit 1 | `E0024` ✓（判据在位） |
-| `LET MUT` 捕获 + 闭包 `SET`（对照） | 成功 | 成功 ✓ |
-
-**修复**：删除两处升级循环（`invoke_closure` + `run_task_segments`），`SET` 的
-判据路径（`set_cell_value_with_token` ⇒ immutable ⇒ `E0024`）一字未动。
-
-### 二、破坏性申报（一致性册 §3.2：发布说明必须显式列出）
-
-依赖此缺陷的代码（函数体/任务体内 `SET` 一个**不可变**的外层绑定）从此报
-`E0024` —— **按规范本就该报** ⇒ 迁移写法 = 把该绑定改 `LET MUT`。
-**零新增诊断码 · 零消息文本变更 · 不留兼容开关**（与 v0.12.1 的口径一致）。
-
-**波及面（全仓扫查 + 全量测试实证，逐个改写）**：
-
-| 文件 | 改动 |
-|---|---|
-| `impl/examples/phase2_demo.wll` | `total` / `i` 改 `LET MUT`（输出不变，examples 契约 3/0 绿） |
-| `wlwl-eval` 内嵌 `c7_child_set_on_captured_let_upgrades_like_single_task` | 翻转 → `c7_child_set_on_captured_immutable_let_is_e0024`（期望 `E0024`） |
-| `wlwl-eval` 内嵌 `p4_a2_mutable_upgrade_persists_after_closure_returns` | 翻转拆两条 → `p4_a2_captured_let_set_is_e0024_during_call` + `p4_a2_no_upgrade_persists_after_closure_returns`（均期望 `E0024`） |
-| `wlwl-eval` 内嵌 `p4_a2_let_set_read_roundtrip` | fixture 改 `LET MUT`（意图不变） |
-| `wlwl-eval` 内嵌 control-flow / for / while / b5 / b6 / c8 共 **12 个 fixture** | 累加器绑定改 `LET MUT`（意图与断言逐字不变） |
-| `impl/crates/wlwl-eval/tests/x24_scope_exit_child_lifetime_contract.rs` | `x24_d` 的 `h` 改 `LET MUT`（断言 `E0054` 逐字不变） |
-| **R1 标准库（wl/std/*.wll）/ probe 夹具 / skill 示例** | **零改动**（本就全 `LET MUT`） |
-
-### 三、新契约
-
-`impl/crates/wlwl-eval/tests/closure_mutability_contract.rs`（**6 例**）：
-①调用过闭包后顶层 `SET` ⇒ `E0024`（SR-001 原复现——修复前现有测试全不覆盖
-此形态，缺陷正从这条盲区漏进来）②任务体 ⇒ `E0024` ③经 StdHost 回调通道
-（`MAP` 的 `f`，走漏斗）⇒ `E0024` ④`LET MUT` 捕获照常共享（对照）⑤闭包本地
-`LET MUT` ⇒ 正常 ⑥具名递归（只读捕获）不受影响。
-**负向验证**：把升级循环加回去（stash 复原缺陷形态）⇒ 例 ①②③ **恰好三条必红**
-（实测 12 passed / 3 failed），复原后契约复跑 15/0 绿。
-
-### 四、门禁（实测，2026-11-29/30）
-
-| 门禁 | 读数 |
-|---|---|
-| `cargo fmt --all -- --check` | **0 diff** |
-| `cargo clippy --locked --workspace --all-targets -- -D warnings` | **0 error** |
-| `cargo test -p wlwl-eval --lib`（fixture 改写后单独复跑） | **921 passed / 0 failed** |
-| 新契约 `closure_mutability_contract` | **15 passed / 0 failed**（含 common 自检 9） |
-| 动态复现脚本（修复后重建二进制） | 4/4 符合预期（两个原缺陷形态报 `E0024`，两个对照不变） |
-| `cargo test -p wlwl-cli --test examples` | **3 passed / 0 failed** |
-| `cargo test --locked --all-targets --no-fail-fast`（SR-001 批全量，2026-11-30） | **138 个 target · 3506 passed / 9 failed**；失败 target 仅 2 个且**全部环境性**（wlwl-error 5 + `stdlib_appendix_a_sync` 4 —— 两守卫刻意不回落、要求规范仓检出，CI 的 spec checkout 已覆盖）⇒ **真失败 0**（对比修复前基线 3490 passed：+16 = 新契约 6 + 内嵌翻转/拆分净增） |
-
-### 五、修复：`/` 与 `%` 的 `i64::MIN ÷ -1` 整数溢出 panic（SR-002）
-
-**缺陷**（静态 + 动态双证）：`builtin_div` / `builtin_mod` 只挡除零，`/(i64::MIN, -1)`
-与 `%` 同型直接触发 Rust 整数溢出 panic（**exit 101、零诊断**；debug/release 均崩，
-除法溢出不受 overflow-checks 影响）。同族 `+`/`-`/`*`/`NEG` 都有 checked 判定报
-`E0035`，唯这两处缺。
-
-**修复**：两处各加 `i1 == i64::MIN && i2 == -1` 守卫 ⇒ `E0035`，消息与
-`+`/`-`/`*` 的 checked 分支**逐字同款**（仅换算符名）：
-`integer overflow in ` / `: … exceeds i64 range`。除零 `E1003`、截断语义
-（`/(-7,2)`=-3 等）一字未动。
-
-**契约**：`impl/crates/wlwl-eval/tests/arithmetic_overflow_contract.rs`（**9 例**）：
-溢出 2 + 截断基线 3 + 除零 2 + `INT` 取值自证 1 + `+` 溢出一致性 1
-（tests/ 此前**没有** `/`/`%` 的溢出测试，也没有 `+` 溢出契约——本文件补齐）。
-**负向验证**（`git archive 6017344` 独立构建实跑）：修复前 `/`/`%` 溢出在
-`lib.rs:7226/7267` panic（CLI 层包成 `E0100` + exit 101、零 `E0035`）⇒ 恰好
-溢出两例红，其余全绿。
-
-### 六、修复：`CHANNEL_TRY_SEND/TRY_RECV` 唤醒停泊对端走裸 enqueue ⇒ 永久搁浅（SR-003）
-
-**缺陷**（静态 + 动态双证）：TRY 成功臂 `pop_*_waiter()` 摘出对端后只
-`enqueue` 不转任务状态 ⇒ 对端仍 `Suspended` ⇒ `begin_run` 拒跑 ⇒ 任务被弹出
-运行队列后被跳过 —— **既不在等待名单、也不在就绪态、再无唤醒路径可达**
-（X-24 修 pop_scope 时记录过同款陷阱，SEND/RECV/CLOSE 三条路径都改了，
-**TRY 两条漏改**）。实测（6017344 构建）：停泊接收方 + 主线 TRY_SEND ⇒
-`TRUE` 后 `E0053`（no peer）、exit 1、值滞留 buf。
-
-**修复**：两臂改走 `Scheduler::wake_channel_op_waiter(tid)`（与 SEND/RECV
-同款，Suspended → Pending + 入队）；`channel_reenqueue_woken` 因此成为死代码，
-连同 doc 注释一并删除（clippy `-D warnings` 会拦）。⚠ 顺带记录的可测面事实：
-TRY_SEND **不走** `try_pair_send`（SEND 有 pair-first）⇒ 同步通道（cap 0）上
-有停泊接收者时 TRY_SEND 恒 `FALSE` ⇒ 本修复的可触达面 = 「缓冲通道 + 停泊
-对端 + buf 有空位/有货」组合（契约按此设计）。
-
-**契约**：`impl/crates/wlwl-eval/tests/channel_try_wakeup_contract.rs`（**5 例**）：
-①TRY_SEND 唤醒停泊接收方（cell==99）②TRY_RECV 唤醒停泊发送方（再 RECV==2）
-③④WouldBlock 对照（FALSE 语义不动）⑤closed ⇒ `E0054`（tests/ 此前无「直接
-TRY 一个 closed 通道」的契约）。⚠ **形态学约束**（契约头注释成文）：通道唤醒的
-恢复粒度是**任务体从段首整体重执行** ⇒ 对端任务体只许含目标通道操作（两级
-sync 握手形态在修复树上同样再停泊，不可用作判据）；单层 gate 即可证明停泊。
-**负向验证**（6017344 导出构建实跑）：恰好例 ①② 红（`got E0053`），其余全绿。
-
-### 七、门禁汇总（2026-11-30，P0 三条修毕）
-
-| 门禁 | 读数 |
-|---|---|
-| `cargo fmt --all -- --check` | **0 diff** |
-| `cargo clippy --locked --workspace --all-targets -- -D warnings` | **0 error** |
-| 新契约 `arithmetic_overflow_contract` / `channel_try_wakeup_contract` | **18/18 · 14/14 绿**（含 common 自检） |
-| `cargo test --locked -p wlwl-eval --lib`（A 修后单跑） | **921 passed / 0 failed** |
-| 动态复现（修复后二进制） | `/(INT(-2^63.0),-1)` 与 `%` 同型 ⇒ `E0035` / exit 1（修前 panic/101）；TRY 搁浅形态 ⇒ TRUE→值→exit 0（修前 E0053） |
-| `cargo test --locked --all-targets --no-fail-fast`（P0 三条修毕全量，2026-11-30） | **140 个 target · 3538 passed / 9 failed**；失败 target 仅 2 个且**全部环境性**（wlwl-error 5 + `stdlib_appendix_a_sync` 4，两守卫刻意要求规范仓检出，CI 已覆盖）⇒ **真失败 0**（+2 target = 本批两份新契约；对比 SR-001 批的 3506：+32 = 两契约 14 例 + common 自检） |
-| `cargo test --locked --all-targets --no-fail-fast`（**P1 修复批全量**，2026-11-30） | **144 个 target · 3639 passed / 9 failed**；失败 target 仅 2 个且**全部环境性**（同上一行）⇒ **真失败 0**（+4 target = lexer/formatter/eval_semantics/format_key_order/sanitize_script_dict_key 五份新契约中三个为新 target；+101 passed 对比 P0 批 3538） |
-| `cargo fmt --all -- --check` / `cargo clippy --locked --workspace --all-targets -- -D warnings`（P1 批） | **0 diff / 0 error** |
-| `cargo test --locked --all-targets --no-fail-fast`（**P1 第二批全量**，2026-12-01） | **146 个 target · 3674 passed / 9 failed**；失败 target 仅 2 个且**全部环境性**（wlwl-error 5 + `stdlib_appendix_a_sync` 4）⇒ **真失败 0**（+2 target = 本批两份新契约 `cancel_scan_contract` / `await_deadlock_contract`） |
-
-### 八、P1 修复批（2026-11-30 · 多 agent 核实 + 修复）
-
-> **流程**：4 个核实 agent 并行（静态读码 + 现成二进制动态复现，全部要求「与既有登记读数一致即不是缺陷」的防误报纪律）⇒ 逐条判定 **属实 / 部分属实 / 不属实 / 需裁决** ⇒ 属实的按文件面切分给修复 agent，每条都做**负向验证**（改回缺陷形态必红）。规范基线 = 讲范仓 **v1.0.4**。
-
-#### 八之一、词法 / 格式化（SR-004 / SR-005 / SR-007 / SR-007b）
-
-| 项 | 缺陷（实测） | 修复 |
-|---|---|---|
-| **SR-004** | Formatter 对「插值体含多语句块」产出**空 `${}`**：`"${(PRINT(1); 2)}"` ⇒ fmt 得 `"${}"`（**副作用表达式被静默丢掉**）⇒ 二次 fmt 得 `""` ⇒ **幂等被破**、`fmt --check` 跑自己的产物报 `W0053`（该输入无规范形式） | 新增 `Slot` 三态（`Bracketed` / `Implicit` / `OneLine`）区分位置语义；插值槽用 `Slot::OneLine` ⇒ 块渲染成 `(a; b)`（**单行**，因字符串内裸 LF 是 E0002）；**拆掉全部 5 处 `unwrap_or_default()`**（插值 1 + 兜底 1 + pattern 3 处经查不可达，改为 total 函数） |
-| **SR-004 同族（核实新发现）** | 块在**表达式位**丢括号 ⇒ `F((PRINT(1); 2))` 产物 `E0011` 不可解析；`LET(a, [(PRINT(1); 2)])` ⇒ 静默变空 | 随 `Slot` 一并修（表达式位 ⇒ `Bracketed`，分支位 ⇒ `Implicit` 跨行） |
-| **SR-004 同族（核实新发现）** | `quote()` 不转义 `$` ⇒ `"multi \${escape} literal"` 格式化后变成插值开头 ⇒ 产物 `E0020: undefined name 'escape'` | `quote()` 补 `\$` 转义 |
-| **SR-005** | 字符串/字节串字面量**接受裸 CR**（LF 报 E0002、CR 静默收进值）：`CODEPOINTS("a\rb")` ⇒ `[97, 13, 98]`、rc=0 | `read_string` / `read_bytes` 的兜底分支把**裸 CR** 与 LF 同判 E0002（§1.1 明文：`\n` / `\r\n` / `\r` 三者等价** ⇒ 文法里的 newline 含裸 CR） |
-| **SR-007** | 插值体内 AST 节点 span 指向**内层假坐标**（1:1 起）：12 行文件第 12 行的 `${未定义名}` ⇒ `E0020` 报 **`1:1`** | `read_interp_body` 对内层 token 的 span 做**基址平移**（记录 `${` 之后的外层 (line,col) + 内层相对偏移）；实测修后报 **`10:10`** 且源行摘录正确 |
-| **SR-007b（核实新发现）** | `bump()` 只在 `
-` 进位行号 ⇒ **CR-only 文件所有诊断行号全错**：3 行 CR-only 文件的第 3 行报 `1:27` | `bump()` 对 `
-` 也进位，并用 `prev_cr` 状态机保证 **CRLF 只进位一次**；同步改写 D11-026 测试的口径（原文「只有行列簿记允许不同」⇒ 改为三种换行**行列也等价**，§1.1 + §11.1） |
-
-**新契约**：`impl/crates/wlwl-lexer/tests/lexer_crlf_and_span_contract.rs`（17 例）· `impl/crates/wlwl-formatter/tests/formatter_tests.rs` 新增 8 组测试（33 → 41）。formatter 侧**形态扫描 28 个块位置**：fmt 成功 + 可再解析 + 幂等，failures=0。
-
-#### 八之二、求值语义（SR-008 / SR-009 / SR-010 / SR-011 / SR-012 + WHILE-ERR 挂死）
-
-| 项 | 缺陷（实测） | 修复 |
-|---|---|---|
-| **SR-008** | 累加器快路径对**非 Array** 右操作数静默 `push` ⇒ `SET(acc, +(acc, 5))` 在**被识别**时得 `[5,5,5]`、**未识别**时报 `E0030` ⇒ 行为随优化是否命中而分叉（违 §4.3 与 ADR-0032 自己的验收判据「识别成功时输出与不识别时逐字节相同」） | `+` / `CONCAT` 的 Cell 分支：右操作数非 Array/Cell ⇒ **落到既有类型错分支** |
-| **SR-009**（降 P2） | `acc_cell_share` 缺被调者遮蔽检查（字典版有）；⚠ 核实确认**所报的「漂移」不成立**（`CellVec::clone` 是深拷贝）——**真实残留**是 `LEN` 对 `Cell` 报自相矛盾的 `E0030 ... got array` | 照抄字典版的遮蔽检查（防御性对齐）+ `builtin_len` 补 `Value::Cell` 臂 |
-| **SR-010** | `strict_types` 边界检查是**纯字符串比较**，缺 §5.2.1 明文要求的 `INTEGER → FLOAT` 放宽 ⇒ `FUN((x: FLOAT), x)` 传 `1` 报 `E0033`（ADR-0010 记载的落点 `strict_types_invocation_check` **全仓不存在**） | 比较前加「INTEGER 实参满足 FLOAT 注解」的放宽（**反方向不放宽**：FLOAT 满足 INTEGER 仍 E0033） |
-| **SR-011** | 控制流构造把 Transfer 转移出的未消费令牌**静默丢弃** ⇒ 实测 **7 处**（比审计报告的 4 处多 3 处）零 `E0103`：`IF` 无 else / `WHILE` 条件 / `FOR` 迭代源 / `MATCH` default 臂 / `MATCH` 命中臂无绑定 / `&&` 左右 / `\|\|` 左右 | 各点收尾把源 Outcome 的 `unconsumed` **并回结果**（复用 `distribute_unconsumed`）；⚠ X-17 登记**只覆盖语句值丢弃点** ⇒ 本族是新增漏报 |
-| **SR-012** | 字面量模式用**同型相等** ⇒ `MATCH(1.0, [[1,"int"]], "default")` 落 `default`（而同一程序 `==(1,1.0)` 是 `TRUE`，自相矛盾）；`LET([1,x],[1.0,2])` 报 `E0026` | `values_equal_loose` 加跨型数值臂；**静态侧同步**：`wlwl-types/src/matchx.rs` 的 `LitKey` 数值归一（否则 W0117「不可达子句」判定会与运行期分叉） |
-| **⚠ 新增（核实发现，疑似 P0 级）** | **`WHILE` 条件为 `ERR` ⇒ 死循环挂死**：`LET(a, ERR("x")); WHILE(<(LEN(a), 0), 0);` **永不退出**（timeout 124）。根因：`is_truthy` 判 ERR 为真，而 `WHILE` 不在 §8.3 消费者表 ⇒ 按 §8.2/§6.2 该 ERR 应终止循环并传播（`IF` 有对应处理） | 条件得 `ERR` ⇒ **终止循环并传播**该 ERR（与 `IF` 无 else / §8.5 逃逸同口径）；未消费集合随值传递 |
-
-**新契约**：`impl/crates/wlwl-eval/tests/eval_semantics_contract.rs`（**38 例**）。
-
-#### 八之三、标准库（SR-017 / SR-019）
-
-| 项 | 缺陷（实测） | 修复 |
-|---|---|---|
-| **SR-017** | 成员 `FORMAT`/`FORMAT_NAMED` 经 `crate::wrap` 进 `serde_json`（`Map` = BTreeMap，未开 `preserve_order`）⇒ **字典键序被改写成字典序**：成员 `[a: 2, b: 1]` vs 全局内建 `[b: 1, a: 2]` ⇒ 违 §4「同一个函数」+ §2.1/§18.3.1「键序是插入序，可观察」 | 成员渲染**迁出 `wrap`**、直通 `Value`（照 `io.rs` 的 PRINT 先例）⇒ 插入序；⚠ **保留** §4.1 已登记的 `RESULT` 差异（成员解包 `OK`）与既有「非数据值 ⇒ E0030」。⚠ **不可**给 `serde_json` 开 `preserve_order`（crate 级 feature，会破坏 `std.json` 的 **字典序**规范行为） |
-| **SR-019** | `HTML_SANITIZE_SCRIPT` 对含 **INTEGER 键**的**合法**字典（§2.1 三型键）报原生 `E0030: expected string dict key` ⇒ 违 §13.4「**没有任何值能让它出错**」 | 成员**本地**把非 STRING 键规范化为 JSON 对象键：`INTEGER` ⇒ 十进制文本；`INSTANCE` ⇒ **稳定 display 文本**（无内存地址）+ 同文本冲突追加 `#2`/`#3`（防 JSON 重复键丢数据）；⚠ 共享的 `crate::json::value_to_json` **语义未动**（`STRINGIFY` 对整数键是否也该接受 = **待裁决项**） |
-
-**新契约**：`impl/crates/wlwl-eval/tests/format_key_order_contract.rs`（**14 例**，含「§4.1 差异仍在」与「闭包仍 E0030」两例）· `impl/crates/wlwl-eval/tests/sanitize_script_dict_key_contract.rs`（**13 例**）。
-
-#### 八之四、核实结论里未修 / 降级 / 待裁决的项
-
-| 项 | 核实判定 | 处置 |
-|---|---|---|
-| **SR-006**（解析/词法/格式化无递归深度上限） | **属实**：CLI 实测括号 **34000 层 OK / 36000 层崩**（`STATUS_STACK_OVERFLOW` 0xC00000FD，**不是 101**、无诊断）；`check`/`run`/`fmt` 三路皆崩 | **本轮不修**：直接加上限会与 §0.4「必须接受所有一致程序」冲突 ⇒ **需要新诊断码 + 规范条款** ⇒ 单独立项 |
-| **SR-018**（UNIQ 平方级） | **属实且是规范性硬条款**（§5.3「**必须**是 O(n) 期望」）；实测 40k 元素 **9.4 s**（同机 DEDUP_BY 0.6 s，~15×）；⚠ **规范文本自身有过期缺陷**：§5.3 实现注把平方归因于「字典线性扫描」并承诺「字典改哈希索引后四员达标」——该前提已随 X-04 兑现，而 UNIQ 的平方来源是**它自己的去重扫描**，且注指向的 §18.6 行**不存在** | **本轮不修**：要给 `Value` 定哈希语义（NaN≠自身、`1`=`1.0`、Dict 无序、闭包结构相等）⇒ **独立裁决**；本轮**登记**为待办 + 规范侧文本须订正 |
-| **SR-020**（FFI `len as u32` 截断） | **属实**（按截断值分配、按全量拷贝）但**可达性极低**（需 ≥4 GiB 实参 JSON；ABI 本身只表达 u32） | 建议 **降 P2**；修法 = 分配前判 `len > u32::MAX-1` ⇒ E0030（1 行 + 1 契约） |
-| **SR-021**（DLL 依赖项搜索顺序） | **部分属实**：`LOAD_WITH_ALTERED_SEARCH_PATH` **不覆盖依赖项** ⇒ CWD/PATH 仍在（`VCRUNTIME140.dll` 是真实目标）；注释「CWD 劫持不了」不实 | 建议 **降 P2**；修法 = 改 `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR \| SEARCH_SYSTEM32` + 旧系统回退；**注释必改** |
-| **SR-013 / SR-014 / SR-015 / SR-016**（`==` 的 ERR 透传 / 取消扫描 / 死锁检测盲区 / AWAIT 过早放弃） | ⚠ **核实未完成**（负责的 agent 撞上 Token Plan 用量上限中断） | **保持待核实**，下一轮重跑核实 |
-
-
-### 九、P1 第二批（2026-11-30 · 错误模型与并发面 · 双 agent 并行）
-
-> **核实先行**：SR-013~016 上一轮**核实未完成**（agent 撞 Token Plan 用量上限）⇒ 本轮重跑核实（静态读码 + 现成二进制动态复现），结论如下：**SR-013 不属实**（审计前提有误），**SR-014/015/016 属实**且**机制已被规范钉死**（§17.8 取消扫描行 + 附录 H.4.3；§17.7 L1 严格态；§17.1「无对端可唤醒」）⇒ **不需改规范**。
-
-#### 九之一、SR-013｜`==`/`!=` 对 `ERR` 返回布尔 —— ❌ **不属实（不改实现）**
-
-审计报告的前提「实现把 `==` 放进消费者注册表跳过透明短路」与实现**不符**：`ERR_CONSUMER_REGISTRY`（`lib.rs`）**不含** `==`/`!=` ⇒ 它们走 `eval_call` 的通用 ERR 短路 ⇒ `builtin_eq`/`builtin_ne` 在 ERR 实参下**不可达**。
-
-**实测（缺陷读数不存在）**：`TYPE(==(ERR("x"),1))` = **`RESULT`**（不是 BOOLEAN）；`==(ERR("x"),ERR("x"))` 同样透传；末条形按 §8.5 报 **E0102 逃逸**（exit 1）⇒ 符合 §2.4（镜像 472）「任一操作数为 `ERR` 变体时,比较函数**不**求布尔,而是透明传播该 `ERR`」。
-
-⚠ **仅余注释矛盾**：`:6729` 说 `==`/`!=`「不在注册表」、`:6790` 说「在注册表里」⇒ 已订正（**只改注释，不改行为**）。
-
-#### 九之二、SR-014｜§17.8「每轮调度前取消扫描」缺失 —— ✅ 已修
-
-**缺陷**：挂起中被 `TASK_CANCEL` 的任务只置 `cancel_requested`、永不被观察 ⇒ 父 `AWAIT` 得 **E0053「no peer task available to wake it (deadlock)」**（而非规范要的 `ERR(kind="Cancelled")`）。
-
-**修复**：新增 `Scheduler::scan_pending_cancellations()`（`runtime.rs`）——真扫描「已置 `cancel_requested` 且未终态」的停泊任务：清通道等待登记 + 置 Cancelled + `wake_dependents`；接线到**每轮调度前**（AWAIT 驱动循环 + 排干循环）⇒ AWAIT 复查 `is_terminal` ⇒ 落进 `builtin_await` **既有的** `Awaited::Cancelled` 臂（未自创形状）。⚠ **不动** `AwaitingChild` 停泊（X-02a/X-02b）与 SHIELD 推迟（X-02）。
-
-#### 九之三、SR-015｜无人 `AWAIT` 的死锁不报 E0065 —— ✅ 已修
-
-**缺陷**：L1 检测的唯一调用点在 AWAIT 驱动循环内 ⇒ 作用域退出路径（`pop_scope` → `scheduler_run_until_idle`）从不判定 ⇒ 同 scope 两个兄弟各停泊在通道、**无人 AWAIT** ⇒ 静默 exit 0、无 E0065（规范 §17.7 L1 严格态要求抛 E0065 并终止，exit 1）。
-
-**修复**：① L1 检测补 §17.7 的「**同一通道上互为对端不算死锁**」排除（**复用** `channel.rs` 的 `try_pair_send`/`try_pair_recv`，零副作用、未另写判定）；② `pop_scope` 内加同 scope 的 L1 判定，放在「第一次排干**之后**、强关通道**之前**」⇒ **不与 X-24「先放行再兜底」打架**（放行后停泊方已不在停泊态 ⇒ L1 自然不命中）。
-
-#### 九之四、SR-016｜AWAIT 在 socket/async 停泊兄弟存在时过早放弃 ⇒ 误报 E0053 —— ✅ 已修
-
-**缺陷**：AWAIT 驱动循环只看**目标自身**是否停泊在 socket/async，而排干循环用**全局**等待者数 ⇒ 服务器形态（worker 停泊通道 + server 停泊 socket）下提前 break ⇒ 误报 E0053（实测含**真实客户端连接**：连接已建立、server 也能发值，却已放弃）。
-
-**修复**：两个分支改用**全局** `socket_waiter_count()` / `async_waiter_count()`（与排干循环字面同款）⇒ 一条判据两处循环不漂移。⚠ **取舍**：原本靠 E0053 快速失败的程序改为**等 socket 事件**（socket 等待方可被唤醒 ⇒ 不满足 §17.1 的 E0053 前提）。
-
-#### 九之五、新发现（核实 agent 实测）｜作用域退出清理无限等待并吞掉已算出的诊断 —— ✅ 已修
-
-**缺陷**：`pop_scope` → `scheduler_run_until_idle` → socket 就绪泵在 `socket_waiter_count() > 0` 时**无限循环** ⇒ 作用域内有**无截止时间**的 socket 等待时程序**永不退出**（实测 30 s 超时挂死），且异常展开途中已算出的诊断（如 E0053）**从未打印**。
-
-**修复**：`runtime.rs` 新增 `readiness_pump_is_stalled()`（**纯状态判据**，无墙钟：`awaiting_targets` 空 ∧ run_queue 空 ∧ 无 Pending/Running ∧ `pending_ready` 空 ∧ 宿主就绪集合中无本调度器的事件）⇒ 泵停 ⇒ drain 继续走 `force_cancel_scope_children`（X-24 兜底半）⇒ 程序能退出且诊断能被打印。
-
-#### 九之六、新契约与门禁
-
-| 项 | 读数 |
-|---|---|
-| `impl/crates/wlwl-eval/tests/cancel_scan_contract.rs` | **19 例**（行为 5：停泊子任务被取消⇒`ERR(kind="Cancelled")`、Pending 对照、SHIELD 推迟不误取消、无截止时间 socket 等待能退出、诊断不被吞；机制 5：清通道登记 / 不动 SHIELD / 不动 AwaitingChild / L1 互为对端排除 / 泵判据是状态制） |
-| `impl/crates/wlwl-eval/tests/await_deadlock_contract.rs` | **7 例**（无人 AWAIT⇒E0065、带 AWAIT⇒E0065 不回归、单挂起⇒E0053 不误报、纯 YIELD 链不报死锁、互为对端不报、取消扫描⇒Cancelled、socket 兄弟在场时 AWAIT 正常等待） |
-| `cargo test --locked -p wlwl-eval --lib` | **922 passed / 0 failed** |
-| `cargo fmt --all -- --check` / `cargo clippy --locked --workspace --all-targets -- -D warnings` | **0 diff / 0 error** |
-| 负向验证 | 逐条改回缺陷形态 ⇒ 对应用例**必红** ⇒ 复原后绿（① 关扫描⇒E0053 ② 关对端排除⇒L1 用例红 ③ socket 分支改回目标自身⇒E0053 ④ 删 pop_scope 的 L1⇒漏报读数复现 ⑤ 关泵判据⇒挂死超时） |
-
-⚠ **残留角（已登记，本批不修）**：`readiness_pump_is_stalled()` 要求 `awaiting_targets` 为空 ⇒ 若作用域退出发生在**被 AWAIT 驱动的任务体内**，泵出口不触发 ⇒ 该角仍可能久等。
-
-
-### 十、注释/文案订正批 + 账目回填（2026-12-06 · 零行为改动）
-
-> 输入 = 静态审计报告 §11 批次一里那 6 条「纯注释/文案」。**5 条已修；1 条（SR-059）判定为行为变更，不在本批**。
-
-| 项 | 缺陷（注释与实现/规范相反） | 订正 |
-|---|---|---|
-| **SR-036** | `EXPECT_ERR` 的注释仍写「`x` 为 `ERR` → `OK(载荷)`」，而实现与规范（一致性册 **X-31** / 总纲 **D-25**）都是 `OK(x)` —— `OK` 分支里装的是**整个 `ERR` 值** | 实测残留 **7 处**（报告只记 2 处）：`test_native.rs` 2 · `wlwl-std/src/lib.rs:329-330` · `wl/std/test.wll` 3 · `wlwl-eval/tests/test_contract.rs:7` ⇒ 全部改成 `OK(x)` |
-| **SR-038** | `W0001` 枚举注释写 `undefined name (read)`，而**全部**发射点在 `wlwl-cli` 的清单体检（`wlwl.toml` 不可用 / `[features]` 未知键 / 值形状非法，位置 `0:0`）；`wlwl-parser` 全仓**无** `W0001` 发射，未定义名字是运行期 `E0020` | 注释改为清单体检口径 |
-| **SR-046** | ① `NEW` 元数错的注释写 `E0051`，而实现（`lib.rs:4352-4356`）、测试断言与规范 §13.1 都是 `E0050`；② `THIS` 注释写「`moved` 按实例持久、每方法体重置留给 9a-5」，而 `call_value_with_receiver`（`lib.rs:9036-9042` 进入置 `moved=false`、`:9058-9068` 返回还原）**已经**按方法体重置 ⇒ 与规范 §15.2「同一次方法调用内的再次求值 → `E0032`」一致 | 改 4 处 `NEW` 注释 + 重写 `THIS` 段 + 订正 3 处 `E0095` 措辞（`E0095`/`E0096` 是 `wlwl-error` 的**保留码**，运行期不发射） |
-| **SR-049** | `fs.rs` 把 `READ_BYTES` 上限写成 **16 MiB**，实际 `MAX_READ_BYTES` = **1 MiB**（`fs.rs:1135`）、规范 §2.2 亦为 1 MiB；原注还写「档位从 1 MiB 推到了 16 MiB」—— 该改动**从未发生** | 两处注释改回 1 MiB（`WRITE_BYTES` = 64 MiB = `compress::MAX_DECOMPRESSED`），删掉那句不存在的事实 |
-| **SR-050** | `fs.rs` 三段仍写「附录 A 抄件尚未同步 ⇒ `check-appendix-a` / `stdlib_appendix_a_sync` 会红」—— 早已随 v1.0.4 的 **D-21**（公共面扩充 58 员）落表同步 | 改写为指向 D-21，并写明本机未检出规范仓时 `stdlib_appendix_a_sync` 按设计 panic（**无回落**） |
-
-**SR-059 未修（判定）**：报告 §11 把它归入「纯注释/文案」，但 `wlwl-ext/src/registry.rs:301-304` 返回的是 `Value::Err(String)`；改成 `ERR([kind: "ExtensionError", …])` 会改**可观察的 `ERR` 载荷形状** ⇒ 属破坏性变更（一致性册 §3.2 申报 + 补契约）⇒ **待业主单独裁决**，不在本批。
-
-**账目回填**：报告新增 **§11.0 进度总表**（三批 + P2 逐项状态，取代原文「三批均需业主裁决后动工」的过期口径）；回填 **SR-027**（P2，2026-11-30 已随「SR-007b」落地，此前**漏标**）；`docs/plan/README.md` 的状态列同步。
-
-**同族第二批（2026-12-06，零行为改动）**：上一批登记的同族残留已全部收口 —— SR-050 族 `wlwl-std/src/text.rs:72-75`（`NFKC` / `CASE_FOLD` / `STRIP_INVISIBLE`）· SR-038 族 **3 处**（`wlwl-types/src/diag.rs:30-32`、`wlwl-types/src/check.rs:17-18`、`wlwl-cli/src/lsp.rs:178-182`）· SR-046 族 `wlwl-value/src/lib.rs` 的 `ThisToken` 三处 `E0095` 措辞（`:1001` / `:1028` / `:1054` → `E0032`）。⚠ SR-038 族实测比初报**多一处**（`wlwl-types/src/check.rs`）。**门禁（第二批后复跑）**：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --workspace --all-targets -- -D warnings` **0 error**。
-
-**门禁（2026-12-06 实测）**：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --workspace --all-targets -- -D warnings` **0 error**。本批**不触碰任何可观察行为**（纯注释/文案）。
-
-⚠ **全量测试本轮未跑完 —— 不记为通过**：本机两次全量 `cargo test --locked --all-targets --no-fail-fast` 分别在 **2400s** 与 **3600s** 上限被终止（第二次由业主中止）。**已跑过的 target 全部 `0 failed`**；读到的唯一失败是 `wlwl-error --lib` 的 **5 条环境性**失败（`spec_path()` 要求 `WLWL_SPEC_PATH` 或同级检出规范仓，无回落）—— `stdlib_appendix_a_sync` 的 4 条同因失败本轮**尚未跑到**，故未出现在读数里。⇒ **本机全量门禁当前不可靠**：第二次在某个 target 上停逾 10 分钟无输出（极慢或挂住），**与本批纯注释改动无关，待单独定位是哪个 target**。
-
-### 十一、批次三第一批：SR-053 定案 → 修（regex `PRIO_MAX` 与 `MAX_NEST` 联动）
-
-> 输入 = 静态审计报告 §6 的 **SR-053**（原标「疑似」）+ §11「测试盲区」第 5 条。**定案 → 修**两段都做完。
-
-**定案（先做）**：补 ≥64 层**嵌套交替** + **平铺交替**两条运行时用例 ⇒ 实测**断崖精确落在 `PRIO_MAX = 64`**（嵌套深 63 取 `P`、深 64 取 `PQ`；平铺 63 支 `P`、64 支 `PQ`），`RE_SEARCH` / `RE_FIND_ALL` 两条路径症状相同 ⇒ 疑似**转实**。期望值取自 **Python `re`**（独立的第二实现，leftmost-first 同族），**不是**抄本实现输出。
-
-**规范侧**：标准库册 **§16.2「左最早,不是左最长」**（`docs/wlwl-spec-reference.md:6024`）明文；§16.5 括号嵌套上限 256 ⇒ 65 层嵌套交替是**合法模式** ⇒ 实测与规范不符 ⇒ **修实现**（不走「不改、等裁决」分支）。
-
-**修复**：`impl/crates/wlwl-std/src/regex.rs`
-- `PRIO_MAX`：**64 → 256**（与编译期 `MAX_NEST` **同源**的推导：嵌套交替链深 d ⇒ 占 d+1 层括号 ⇒ d ≤ 255 ⇒ 通往最深判别位的路径 ≤ 256 格 ⇒ 判别位永远落在封顶内）。
-- 连带：`prio_len` **`u8` → `u16`**（满路径长度 256，`u8` 装不下 ⇒ 会**回绕**）。
-- 订正 4 处已失效的注释（旧「64 绰绰有余」的断言、「栈上拷 64 字节」等）。
-
-⚠ **未选「双键裁决」**：第二键必须**忠实保序**；有界摘要（路径长度 / 末次分裂 pc / 溢出见证）**都不是保序的**（各有反例），唯一保序的第二键是**完整路径** ⇒ 贪婪热路径退回 O(n²)（`PRIO_MAX` 当初正是为 W-04 基准而设）⇒ 双键裁决属 VM 结构性改造，须单独立项。
-
-**契约**：`impl/crates/wlwl-eval/tests/regex_prio_contract.rs`（**12 例**：嵌套族 / 平铺族 / 封顶与编译期闸同源的边界 —— 255 层合法取 `P`、257 层 `E0030`）。**负向验证**：`PRIO_MAX` 改回 64 ⇒ 3 条必红（`got PQ`），复原 ⇒ 12 绿。
-
-**门禁（实测）**：`cargo test --locked -p wlwl-eval --test regex_prio_contract` **12 passed / 0 failed**（独立复跑）· `cargo test --locked -p wlwl-std` **396 passed** · 相关契约 `regex_contract` 19 + `regex_cache_contract` 14 + `h5_h6_alias_contract` 18 + `failure_surface_contract` 13 全绿。
-
-⚠ **残余（待裁决）**：**平铺交替 ≥257 支**仍会塌缩（路径长度 = 支序，封顶管不到）⇒ 彻底修需**无界路径**或**平衡交替树**（把路径压成 log₂ 支数）—— **单独立项**。⚠ **未把它钉成契约**（钉死等于把 bug 写成契约）。
-
-⚠ **基准存档同步**：`impl/crates/wlwl-eval/benches/baseline.txt` 段九订正（原记「路径长度封顶 64」+ **已被证伪**的推理「交替的选择深度是模式里的分支数…64 绰绰有余」），并标明该段读数**测于 `PRIO_MAX = 64` 下、待重测**（封顶改 256 ⇒ `Thread` 内联 `prio` 数组 64 → 256 字节、每次 `Split` 分叉拷贝量 **×4**；**线性结论不受影响**，常数因子变了）。
-
-### 十二、批次三第二批：SR-044 `wlwl check` 并发契约分析的指数展开 → 纯记忆化
-
-> 输入 = 静态审计报告 §6 的 **SR-044**（P2 性能缺陷；报告称「唯一可能真挂死」的性能项）。
-
-**缺陷**：`wlwl check`（及 LSP 同一条路径）对命名函数做**指数路径**展开 —— 一条 n 层无环链 `f1(){f2();f2()} … fn(){f_{n+1}();f_{n+1}()}` 的函数体走查次数是 **2ⁿ−1**（`f_k` 被走查 2^(k−1) 次）。
-
-**修复**：**纯记忆化**（`impl/crates/wlwl-types/src/check.rs`）
-- 新增**线程局部**确定性工作量计数器 `ConcurrencyWorkCounters{named_fn_body_walks}`（`concurrency_work_counters()` / `reset_concurrency_work_counters()`，照 `wlwl_value::ValueWorkCounters` 先例；**计数点收在函数体走查处**，即被测结构内部）。
-- `ExpandKey{name, depth, in_bubble, fn_stack, task_frame}` —— **5 维键**。⚠ **报告原建议的 `(函数名, depth)` 不健全**：实测证明只按这两维记忆会**静默丢掉规则 ②（共享可变绑定）的通知**（假阴性）⇒ `fn_stack`（递归守卫按**名字成员**判定，栈不同 ⇒ 守卫结论不同 ⇒ 跳过会漏报）与 `task_frame`（规则 ② 按**任务实例**逐个记账）两维**不可省**。
-- **未取**「展开预算 + 超限降级为 notice」那条路（notice 措辞需业主定）⇒ **零 E/W 码、零诊断文本变更、语言公共面零变更**。
-- ⚠ **新增 Rust 级测量面**（**非**语言公共面、不进任何码表）：`wlwl_types::{concurrency_work_counters, reset_concurrency_work_counters, ConcurrencyWorkCounters}`。
-
-**读数对照（确定性计数，禁墙钟比值）**
-
-| 链长 n | 修复前 `named_fn_body_walks` | 修复后 |
-|---|---|---|
-| 10 | **1023** = 2¹⁰−1 | **10** |
-| 15 | **32767** = 2¹⁵−1 | **15** |
-| 20 | **1048575** = 2²⁰−1 | **20** |
-| 22 | **4194303** = 2²²−1 | **22** |
-| 24 | **16777215** = 2²⁴−1 | **24** |
-| 30 | 2³⁰−1 = **1073741823**（定律值，未直测） | **30**（直测） |
-
-⚠ **订正报告的两处**：① 坐标实为 `expand_fn` @ `check.rs:1507-1521`（调用点 `:1435-1438`），原记 `:1432-1436` / `:1504-1518` 差约 3 行；② 30 层链的**整链**总数是 **2³⁰−1 = 1,073,741,823**，报告原记的 2²⁹ = 536,870,912 是**最深那个函数单独**的次数。
-
-**契约**：`impl/crates/wlwl-types/tests/sr044_expand_cost.rs`（**5 例** = 2 条计数守卫 + 3 条行为守卫）。**负向验证**：① 关掉记忆化 ⇒ 计数守卫红（`count(10)=1023, count(20)=1048575`），同一状态下 3 条**行为**守卫仍绿 ⇒ 记忆化只改「算了几次」、不改「算出什么」；② 去掉 `task_frame` 维度 ⇒ 规则 ② 守卫红（通知消失）。复原后 5 绿。
-
-**门禁（实测）**：`cargo test --locked -p wlwl-types` **146 单测 + 5 守卫 / 0 failed**（我独立复跑：5 passed，读数 10 / 20 / 30）· `cargo check --locked -p wlwl-cli` clean —— CLI 与 LSP **两条路径共用同一入口**（`wlwl-cli/src/main.rs:1873` + `lsp.rs:192` ⇒ `collect_static_diagnostics`）⇒ 两处同时受益。
-
-⚠ **残余（登记）**：记忆化约束的是**重复**工作，约束不了**互不相同**的调用路径 ⇒ 指数多条**不同路径**的 DAG 仍是指数成本（每条路径一个不同键）⇒ 彻底封顶需「展开预算 + 降级 notice」（措辞待业主定）。
-
-### 十三、裁决台账（2026-12-07 · 业主授权代理裁决）+ 本机全量门禁基线
-
-> **授权**：业主 2026-12-07 指示「尚待我裁决的项目请在请示顾问的前提下，自行选择最优解，然后修订相关文档，最后 push」。顾问已请示，采纳其两条硬约束：**不重新拍板已在案的两条**（§八之四 已把 SR-006 / SR-018 记为「本轮不修 + 登记」）· **push 只覆盖本仓 `main`**（规范仓 / tag / release 不在授权内）。
-> **完整台账**（逐项依据与代价）：审计报告 [`docs/plan/wlwl-v0.12.1-static-review-20261128.md`](docs/plan/wlwl-v0.12.1-static-review-20261128.md) **§11.1**；本机门禁基线见同文件 **§11.2**。
-
-**裁决结果（摘要）**
-
-| 裁决为「**修**」 | 裁决为「**本轮不实现，登记 + 方案草案**」 |
-|---|---|
-| **SR-032** `CONCAT(String,String)` → `E0030`；`INDEX(String)` → 码点坐标（破坏性） | **SR-018** UNIQ 平方级（需给 `Value` 定哈希语义 + 规范侧订正） |
-| **SR-035** 模块顶层吞 `Signal::Return` → 至少报 `E0014`（破坏性） | **SR-006** 解析深度上限（需**新诊断码** + 规范条款 ⇒ 等规范仓发版窗口） |
-| **SR-037** `PANIC(msg)` 校验 → 复用**既有 `E0030`** | **SR-051** fs 目录递归深度闸（需 §2 成文深度边界 ⇒ 跨仓） |
-| **SR-025** 尾逗号 → 报**既有 `E0012`**（收紧接受面，破坏性） | **SR-043** 规范镜像 H.6 实现注订正（**规范仓**，本轮授权不覆盖） |
-| **SR-026** 字节串字面量作模式 → 折叠 `BytesLit` 进模式臂（补齐附录 A.2） | **SR-044 残余** 不同路径 DAG 的指数展开（需「展开预算 + notice」⇒ 新提示面） |
-| **SR-056** LSP 帧上限 16 MiB + `read_line` 限长；超限 ⇒ 记诊断并终止该连接（不 abort） | **SR-053 残余** 平铺交替 ≥257 支塌缩（需 VM 结构性改造） |
-| **SR-059** 扩展无载荷时 `ERR` → `ERR([kind:"ExtensionError", op, reason])`（破坏性） | |
-
-**共同底线**：**零新增 E/W 诊断码**（规范版本锁死 v1.0.4；凡需新码的一律登记待办）· 凡改可观察行为 ⇒ 按一致性册 §3.2 **申报破坏性** + 补契约 · **不留兼容开关**。
-
-**同批附带决定**：`[Unreleased]` 仍**未定版号**，本轮**不发版、不打 tag**；push 范围**仅本仓 `main`**。
-
-**本机全量门禁基线（§11.2）**：160 个测试二进制逐个跑 ⇒ 142 个 ≤120s、18 个 >120s；**`json_contract` 单独跑 308.1s / 49 passed / 0 failed ⇒ 慢但会跑完，无死锁**。成因 = 桌面应用常驻占 60~80% CPU（门禁跑时占 CPU 的大头是本会话自己）+ Defender 实时保护 + debug 构建 + 并发过度订阅。CI 用**同一条**命令能跑完 ⇒ 差异是环境不是代码。⇒ **处置：全量交给 CI 三平台，本机只跑相关 target**；且**禁止**直接跑 `target/debug/deps/*.exe` 做门禁（会缺 cargo 构建前置 ⇒ 实测 18 个 target 假失败于 `wlwl binary not found`）。
-
-### 十四、裁决「修」的第一批落地：SR-025 尾逗号收紧 / SR-026 字节串可作模式
-
-> 输入 = §13 裁决台账里判为「**修**」的两条解析器条目。**版本口径**：SR-025 是**收紧接受面**的破坏性变更 ⇒ 按 semver 应落**次版本**（口径记为 **0.13.0**）；§11.1 已定「本轮不发版、不打 tag」⇒ **本段版本号只写在 CHANGELOG**，`impl/Cargo.toml` **不动**。
-
-#### SR-025｜尾逗号接受面收紧 —— **breaking**
-
-| 项 | 内容 |
-|---|---|
-| **变更** | 附录 A.2 的六个列表产生式（`ArrayLit` / `DictLit` / `ClauseArray` / `name_array` / `ArrayPattern` / `DictPattern`）**一律不接受尾逗号**。实现此前**接受**其中五处（数组字面量 / 字典字面量 / 数组模式 / 字典模式 / `MATCH` 子句表）⇒ **一律收紧**，尾逗号报**既有 `E0012`**（**零新增诊断码**），诊断指向该逗号。导入名表（`IMPORT`/`EXPORT`/`SEALED`）本就拒绝 ⇒ 仅把码由 `E0010` **对齐**为 `E0012`（接受面不变）。 |
-| **受影响条款** | 语言核心册 附录 A.2（六条列表产生式）+ §7.1 `ClauseArray` + §9.2 `name_array` |
-| **为什么成立** | 规范文本**本来**就不接受尾逗号 ⇒ 先前被接受的程序**本就违反附录 A.2**（是不合规程序）⇒ 收紧**不使任何合规程序失效**，属 §3.4 **例外 2（规范缺陷修复）**方向的实现侧收敛：消除「族内五处四收一拒、且码不一」的两套语义，**不引入新的自由度**（接受面只会**变小**）。零新增 E/W 码。 |
-| **迁移写法** | `[1, 2,]` → `[1, 2]`；`[a, b,]` → `[a, b]`；`MATCH(x, [[1,"a"],])` → `MATCH(x, [[1,"a"]])`；`IMPORT("m", ["a",])` → `IMPORT("m", ["a"])`。⚠ **`[a, b, *rest]` 不是尾逗号**（附录 A.2 的 `ArrayPattern` 明写该可选分支）⇒ **不受影响**，勿误改。 |
-| **实现状态** | 已实现（`impl/crates/wlwl-parser/src/lib.rs`；契约 `sr025_026_parser_contract.rs` **14 例**绿；**负向验证**：五处改回缺陷形态 ⇒ **3 例必红**，SR-026 的 4 例保持绿（两族互不串味），复原后 14/14 绿；`cargo test --locked -p wlwl-parser` **222 passed / 0 failed**；我独立复跑契约 **14 passed / 0 failed**）。 |
-
-#### SR-026｜字节串字面量可作模式 —— **非破坏性**（实现向规范补齐；属可观察行为变更，故登记）
-
-| 项 | 内容 |
-|---|---|
-| **变更** | 字节串字面量 `b"…"` 现在**可以出现在模式位**（`MATCH` 子句模式 / `LET` 解构模式 / 数组模式元素位 / 字典模式键位），此前报 `E0010 expected pattern, got BytesLit([…])`。脱糖形状**逐字沿用 §1.8**：表达式位是 `ARRAY[INTEGER]`，模式位是**同形**的「元素为各字节整数字面量模式的数组模式」⇒ 匹配按 §7.2 结构匹配 + §2.4 深度相等（数字跨类型）走，**逐字节**比。**无新类型、无新 AST 节点、未改求值器**。 |
-| **受影响条款** | 语言核心册 §1.8（字节串脱糖）+ §7.2（模式）+ 附录 A.2（`Literal` / `Pattern`） |
-| **为什么成立** | 附录 A.2 的 `Literal` **含** `bytes_lit`、`Pattern` **含** `Literal` ⇒ 实现此前比附录**窄** ⇒ 本条**消除「实现比规范窄」这一偏差**，方向与 §3.4 例外 2 同向（消除两套语义），**不引入新的自由度**（接受面只会**变大**到规范上限）。零新增 E/W 码。 |
-| **迁移写法** | **无**。原先写 `b"AB"` 作模式被拒的程序**直接可用**；若曾用 `E0010` 做门禁分流，需把该形态从「语法错」分支移出。⚠ 语义副作用须知：因 §1.8 的脱糖，`b"AB"` 模式与 `[65, 66]` **是同一个值形状** ⇒ 二者互相匹配（这是规范既有语义，不是本次新增）。 |
-| **实现状态** | 已实现（同上文件；契约含脱糖同形断言 + 端到端读数 `hit` / `hit`（`[65,66]` 同形）/ `no`（不同字节）/ `no`（长度不同）/ `empty`，exit=0；**负向验证**：改回缺陷形态 ⇒ **3 例必红**，SR-025 的 8 例保持绿）。 |
-
-**⚠ 两条边界（有意保留，不在裁决内）**：① `MATCH` 子句的**体**不是列表 ⇒ `[1, "a",]` 里那个逗号仍报 `E0011`；② 圆括号族（`F(1,)`）仍报 `E0010`。**⚠ 既存偏窄（记为待办）**：字典模式**键位**只收字面量类形态（附录 A.2 说键是 `Expression`）⇒ `["a"+"b": v]` 仍被拒 —— 本轮只在该槽位**加**了字节串一种形态，未顺手放宽。
-
-### 十五、裁决「修」的第二批落地：SR-059 扩展 `ERR` 载荷统一为字典
-
-> 输入 = §13 裁决台账里判为「**修**」的 SR-059。**版本口径**：属**破坏性**载荷形状变更 ⇒ 与 §十四 同批落 **0.13.0 口径**；本轮**不发版、不打 tag**，`impl/Cargo.toml` **不动**。
-
-| 项 | 内容 |
-|---|---|
-| **变更** | ① 扩展成员**未交载荷**（返回码任意，含 0）时，宿主返回的 `ERR` 载荷**从字符串变字典**：`ERR("extension member 'X' returned no payload (code N)")` ⇒ `ERR(["kind": "ExtensionError", "op": "X", "reason": "extension member returned no payload (code N)"])`。② 扩展**返回码非零且未交 `err` 载荷**时，载荷的 `kind` 由 `"extension_error"` 变为 **`"ExtensionError"`**（`op`/`reason` 不变）。③ 扩展**自带** `{"err": {...}}` 的载荷**不变**（原样透传，`kind` 是扩展自己的家族名）。 |
-| **受影响条款** | 扩展 ABI 边界（`wlwl-ext/src/registry.rs` 的 `interpret` / `err_payload`）；一致性册 §5.5 扩展登记台账 |
-| **为什么成立** | 一致性册 §3.4 **例外 2（规范缺陷修复）** —— 宿主自造 `ERR` 的载荷形状在 std 全域是 `{kind, op, reason}` 字典（`FsError` / `HttpError` / `LogError` / …，13 处 helper 一致），唯扩展边界一处是字符串 ⇒ 同一族内**两套载荷形状**；修复方向是**消除两套语义**（取唯一能交付的那一种），**不引入新的自由度**（字段集与字段名照抄 std，不新增键、不新增诊断码）。**零新增 E/W 诊断码**；**不留兼容开关**。 |
-| **两处口径**（owner 授权代理裁决） | ① `kind` 统一为 **`"ExtensionError"`**（std 全域无一处 snake_case，且与扩展自己的 `TlsError`/`CryptoError` 同族同款）；② `op` 取**限定名** `"<ns>:<member>"` —— std 因命名空间固定可用裸名，而扩展命名空间是**运行期**加载、不进公共面 ⇒ 裸成员名不唯一，限定名正是 ABI 规定的**运行期派发键**。**字段名与形状**与 std 逐字一致，仅 `op` 的**取值**按扩展域取限定名。 |
-| **迁移写法** | 只判「是不是失败」的程序**无需改动**（`IS_ERR` / `ERR_PAYLOAD` / `TAKE_ERR` / `TRY` 只取载荷值，不看其类型）。**把载荷当字符串用**的程序要改：旧 `IF(p == "extension member 'tls:CONNECT' returned no payload (code 3)", ...)` 的**字符串比较一律失效** ⇒ 改为按字段读：`IF(AT_K(p, "kind", "") == "ExtensionError", PRINT(AT_K(p, "reason", "?")))`；判「是哪个成员」读 `op`（值为限定名）；依赖 `kind == "extension_error"` 的分支改成 `"ExtensionError"`。 |
-| **实现状态** | 已实现（`impl/crates/wlwl-ext/src/registry.rs`；契约 `sr059_extension_err_payload_contract.rs` **4 例**绿 —— 测试运行时用 `rustc --crate-type cdylib` 编一份最小扩展并**真的加载**它，载荷形状只在动态库边界上才观察得到；**负向验证**：回退载荷形状 ⇒ **2 红**，回退 `kind` 值 ⇒ **1 红**，两次均已复原）。`cargo test -p wlwl-ext` **5 单测 + 4 契约 / 0 failed**；`cargo test -p wlwl-eval --test ext_loader_contract` **22 passed / 0 failed**；我独立复跑契约 **4 passed / 0 failed**。 |
-
-⚠ **跨仓/邻仓遗留（不在本轮授权内，未动）**：`impl/ext/wlwl-tls-ext/tests/common/mod.rs:222` 有一份**镜像宿主旧行为**的 fixture（`"kind": "extension_error"`）—— 该 crate 是**独立 workspace**、且它是扩展**自带**载荷的测试替身、不经宿主 `interpret` ⇒ **不受本次改动影响、不会变红**，但口径已分叉，需另行同步；规范仓 `wlwl-spec-v1` 若已明文扩展 `ERR` 载荷形状，亦需同步订正。
-
-### 十六、裁决「修」的第三批落地：SR-024 / SR-032 / SR-035 / SR-037 / SR-056
-
-> 输入 = §13 裁决台账里判为「**修**」的五条。**版本口径**：其中四条是**行为变更** ⇒ 与 §十四/§十五 同批落 **0.13.0 口径**；本轮**不发版、不打 tag**，`impl/Cargo.toml` **不动**。
-
-| 项 | 类别 | 变更 | 迁移写法 |
-|---|---|---|---|
-| **SR-032** `CONCAT(String,String)` / `INDEX(String)` | **breaking** | `CONCAT` **删掉 `(STRING, STRING)` 支** ⇒ 两个字符串实参报 **`E0030`**（既有码，零新增）；错误文案收窄为「expected (ARRAY, ARRAY)」。`INDEX(String)` 由**字节偏移**改**码点坐标**（`s[..byte_off].chars().count() + 1`，1-based）⇒ 与 `LEN` / `s[i]` / `SUB` / `PAD_*` / `INDEX_OF` 全族对齐 | 字符串拼接 `CONCAT(a,b)` → **`+(a,b)`**；数组连接 `CONCAT(a,b)` 不变；`INDEX("héllo","l")` 由 **4**（字节）变 **3**（码点） |
-| **SR-035** 模块顶层吞 `Signal::Return` | **breaking** | `eval_module` 逐字镜像程序顶层：`RETURN <ERR 载荷>` ⇒ **`E0102`**（§8.5 顶层逃逸，先判载荷再判信号）；`RETURN <其它值>` ⇒ **`E0014`**（§6.4）。⚠ 旧注释声称「IMPORT 站点会看到这个 ERR 并按 §12.6 传播」——**与实现事实不符**（载荷在 `eval_module` 就被丢弃，IMPORT 站点看不到）⇒ 那条「传播」从未发生 | 模块顶层的 `RETURN` 原本被静默吞掉 ⇒ 现在会**报错**。把顶层 `RETURN` 挪进函数体（`RETURN` 本就只该在函数内用） |
-| **SR-037** `PANIC(msg)` 实参校验 | **breaking** | `msg` 必须是 STRING/DICT，违例报**既有 `E0030`**（零新增码；照抄同族 `ERR(e)` 的校验体例） | `PANIC(123)` 之类原本能过的程序现在报 `E0030` ⇒ 改成 `PANIC("…")` 或 `PANIC([kind: …])` |
-| **SR-056** LSP 帧上限 | **breaking**（对 LSP 客户端） | `read_frame` 的**三处无上限读取**收口：帧载荷长度**先**与 `MAX_FRAME_BYTES`（**16 MiB**）比、超限**在分配之前**返回违例；帧头行改 `read_line_bounded`（上限 8 KiB）；载荷非 UTF-8 不再**静默**当 EOF。违例 ⇒ 走 LSP 既有的 `window/logMessage`（`type: 1`）报出原因 ⇒ **终止该连接** ⇒ 退出码 **3**（§11.4「读不出来的文本」），**不 abort**、不新增任何 E/W 码 | 畸形帧（超大 `Content-Length` / 超长头行 / 非 UTF-8 载荷）原先会让进程**被 abort 掉**（诊断随之丢失），现在会收到一条 `window/logMessage` 且进程以 3 退出 |
-| **SR-024** `stable_tree` O(n²) | 非破坏 | 值树只建一次、每个节点只序列化**自己那部分**、子节点规范化文本**自底向上复用** ⇒ 重扫与重复物化降到 O(n)。⚠ **摘要字节一个都没变**（每个节点的 `hash` 仍覆盖整棵子树 —— `ast_schema_version "0.4.0"` 的可观察行为）⇒ 摘要字节总量仍 O(n·d)，**那是语义决定的固有下界** | 无（纯内部性能） |
-
-**契约与门禁（实测）**
-
-- **SR-032/035/037**：`impl/crates/wlwl-eval/tests/sr032_035_037_semantics_contract.rs`（**29 例**）—— 我独立复跑 **29 passed / 0 failed**；`cargo test --locked -p wlwl-eval --lib` **922 passed / 0 failed**（含被翻转的既有内嵌用例 `b12_concat_array_and_string`）。
-- **SR-024**：`impl/crates/wlwl-ast/tests/stable_work_guard.rs`（确定性工作量计数，**线程局部**，四个计数器各有下界断言 + 线性上界 `≤8×N` / `≤128×N`；测量跑在 256 MiB 栈的大线程上）与 `tests/stable_byte_identity.rs`（**摘要逐字节不变**）。我独立复跑的读数：N=1000 ⇒ `value_nodes_scanned=4902`（≈4.9×N）/ `canonical_bytes_serialized=83759`（≈84×N）/ `hashed_bytes=1093676`；N=10000 ⇒ `49698` / `855346` / `33398106` ⇒ **重扫与物化线性，摘要字节按深度增长**。`cargo test --locked -p wlwl-ast` **94 passed / 0 failed**。
-- **SR-056**：`impl/crates/wlwl-cli/tests/lsp_frame_limit_contract.rs`（**3 例**：超大 `Content-Length` ⇒ 退出码 3 + 有诊断；超长头行 ⇒ 同；**合法帧不误伤**）+ `lsp.rs` 内联单测 4 例。**负向验证**：违规路径改回「静默退出」的旧行为 ⇒ **2 例必红**（`expected exit 3, got 0`），「合法帧仍被服务」保持绿 ⇒ 守卫不是死测试；复原后 3 绿。
-
-### 十七、CI 红门禁链的实测归因（2026-12-07 · 逐次查证）
-
-> **起因**：查远端 CI 发现 **`#352`–`#359` 连续 8 次全红，且每次红在不同的门禁**。此前**无人记录**这件事。完整表格见审计报告 **§11.3**。
-
-| 门禁 | 红在哪几次 | 归因 | 处置 |
-|---|---|---|---|
-| `cargo fmt --check` | #356 / #357 / #358 | **我的责任**：加 SR-060 守卫后只复跑了测试、**漏跑 fmt** ⇒ `gen_appendix_g.rs:89` 超长未折行 | ✅ 已修（`696e40c`）—— CI **#359 的 fmt 步已通过**（该 run 的失败步从 #9 移到 #11） |
-| `cargo doc --no-deps -D warnings` | #355 / #359 | **7 处文档链接指向私有项**：`matchx.rs`（`LitKey::Num`/`NumKey`）、`stable.rs` ×4（`strip_spans`/`canonical_text`/`hash_canon`/`build_node`）、`sanitize.rs`（`json_key_text`） | ✅ 已修（`9e7296e`）—— 本机 `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps` 复现 exit 101 → 修后 **exit 0** |
-| `cargo-deny check` | #352 / #353 / #354 | **依赖漂移 + 触发路径在本仓不可达**：`serde_json` 两条漏洞公告（`RUSTSEC-2026-0649` / `RUSTSEC-2026-0650`）。根因之一 = **`impl/Cargo.lock` 不入库** ⇒ CI 每次重新解析 ⇒ crates.io 一发新版就吸进来。但处置不是「等补丁」而是「登记为不可达 + 防御性」：① 全仓零处 `RawValue`/`raw_value`；② serde_json 实际启用特性 = **`default,std`** ⇒ `raw_value` 未开 ⇒ `RawValue` 类型在本仓构建里不存在；③ 公告 0650 的魔法键绕过在 serde_json 源码里**整段被 `#[cfg(feature = "raw_value")]` 门控** ⇒ feature 未开时深度上限照常生效 | ✅ 已在 `impl/deny.toml` 的 `[advisories] ignore` 里按仓里现成体例（rustls 那四条）**登记两条 + 事实理由 + 「上游修复后删除」提醒**。**本机复现**：登记前 `cargo deny check` exit 1 → 登记后 **exit 0**。⚠ **两条其实都已被 1.0.157 修复**（`[versions] patched = [">= 1.0.157"]`）⇒ CI 的全新解析**根本不会触发**它们 ⇒ 登记是**防御性**的。⚠ 登记 ≠ 认定无害：只登记「本仓不可达」；**一旦本仓开始用 `RawValue`，或上游把该处理移出 feature 门控，必须立刻重新评估** |
-
-⚠ **治理隐患（登记待办，不在本轮授权内）**：每次推送远端都提示 `Bypassed rule violations … 4 of 4 required status checks are expected` ⇒ **分支保护的必需检查一直被绕过** ⇒ 红门禁拦不住推送，这解释了「连续 8 次全红却仍在推」。是否收紧（禁止绕过 / 要求全绿才许推）属仓库治理决策。
-
-⚠ **据此更正一句此前的话**：「push 后 CI 三平台是首个完整全量检查」在本轮**不成立** —— CI 从 #352 起就没绿过，**审计批（P0 3 条 + P1 18 条）从未拿到过一次 CI 全绿读数**。这是本轮最重要的治理发现。
-
-#### 十七之一 · 2026-12-07 当天的推进（fmt / clippy / doc 已在 CI 上转绿，仍卡在 cargo-deny）
-
-| run | 提交 | 逐步结论 |
-|---|---|---|
-| #359 | `696e40c` fmt 修复 | fmt ✅ · clippy ✅ · doc ❌ ⇒ **fmt 修复在 CI 上确认生效** |
-| #360 / #361 | `9e7296e` / `81018f5` | fmt ✅ · clippy ✅ · **doc ✅** · deny ❌ ⇒ **doc 修复在 CI 上确认生效** |
-| #362 | `4229b24` deny 登记 | 同上（deny 仍 ❌）⇒ **登记与这次红无关**（#356–#361 没登记也红） |
-
-**卡住的一环 = `cargo-deny check`（第 13 步）**，硬事实三条：① 它在 CI 上**只跑 1 秒** ⇒ 失败发生在**公告分析之前**（真分析要先克隆 advisory-db，几十秒）⇒ 是**配置 / 依赖解析层**的早退；② **本机复现不出来** —— 按 CI 原序列（`generate-lockfile` → `metadata --all-features --locked` → `deny --locked --all-features check`）**exit 0**，**镜像图**（serde_json 1.0.156）与 **crates.io 直连图**（1.0.157）**都 exit 0** ⇒ 排除「锁文件与 `--all-features` 冲突」「公告命中」「配置解析失败」；③ 两条 serde_json 公告其实**都已被 1.0.157 修复**（`[versions] patched = [">= 1.0.157"]`）⇒ CI 的全新解析**根本不会触发**它们 ⇒ `deny.toml` 的登记是**防御性**的。⇒ **缺的一环只有 CI 那一步的原文输出**（API 要鉴权、公开页面按步日志端点对未登录 404）⇒ 需业主复制那几行。
-
-⚠ **更要紧的一件**：deny 之后 **10 道门禁至今一次没跑过**（conformance · 主测试 · Python §5.4 · 状态列↔契约表 · check-appendix-a · real-ai check · TLS extension · cargo bench smoke）⇒ **「审计批第一次拿到完整 CI 读数」还没到**；本机全量又跑不完 ⇒ 完整验收**只能靠 CI** ⇒ 这是接下来所有工作的前提。
-
-### 十八、四路并行的 12 条 P2 落地（SR-030 / 039 / 040 / 041 / 045 / 047 / 048 / 052 / 054 / 055 / 057 / 058）
-
-> 派工的三个 agent 撞 Token Plan 上限（波 3 完成、波 4 完成实施但门禁未跑完、波 1/2 死在调研阶段、**零代码改动**）⇒ 波 3 与波 4 的成果由主控复核，**SR-030 / SR-045 由主控亲手做**。**全部零新增 E/W 诊断码、全部带契约 + 负向验证。**
-
-| 条 | 变更 | 类别 |
-|---|---|---|
-| **SR-030** | `INT` 上界判据 `>` → `>=`（`i64::MAX as f64` **精确等于 2^63** ⇒ 该值此前**静默饱和**成 `i64::MAX`）⇒ 2^63 报 E0035；下界不动（`-2^63` 是合法 i64） | 纠偏 |
-| **SR-039** | 取消 ⇒ **清空通道等待登记**（此前独缺通道这一支 ⇒ 可与已取消任务「配对」、发送方的值滞留在 buf） | **breaking** |
-| **SR-040** | 已取消作用域里 `SPAWN` 的新任务**继承取消**（此前不继承 ⇒ 「先取消、再 spawn」可躲开取消） | **breaking** |
-| **SR-041** | `force_cancel_scope_children` 的**非停泊**分支补 `wake_dependents`（否则 `AWAIT` 等待者永远等不到结果） | 防御性 |
-| **SR-045** | `CLASS` **同名成员折叠**（后者覆盖前者）⇒ `NEW` 与 `CALL_METHOD`/`GET_PROP` 同源（此前两条路径各取一个） | **breaking** |
-| **SR-047** | 静态层删「空名单整模块导入」分支 + **收紧 `host_suspend_member` 的兜底**（§10.1：命名空间成员**必须**经 `IMPORT` 导入 ⇒ 不该按调用点拼写认） | 纠偏（诊断集合**变小一条**，仅影响本就非法的程序；运行期仍报 `E0020`） |
-| **SR-048** | `.wll.sig` 要求 `EXPORT` 后**有分隔空白** + 名字首字符为字母/`_`；**Unicode 字母按 §1.3 保留不拒**（要 ASCII-only 得先改规范） | **breaking**（接受面收窄；仓内 12 份既有夹具无需改） |
-| **SR-052** | `PRINT`/`PRINT_ERR` 改**显式 `write!`** + **成文的失败策略**（写失败不再以 Rust panic 终止进程） | **breaking** |
-| **SR-054** | regex 主串**只物化一次**（`find`/`find_all` 改收 `&[char]`，五个 `RE_*` 调用点一并改）+ 确定性工作量计数器 + 结构守卫 | 性能（线性结论不变，常数因子变） |
-| **SR-055** | 扩展命名空间**重复成员名不再静默覆盖** ⇒ `insert` 返回 `Some` 时报**契约错误** | **breaking** |
-| **SR-057** | LSP 未 `shutdown` 就 `exit` ⇒ 退出码**非零**（依 LSP 规范）。⚠ 连带**订正了既有测试** `lsp_smoke.rs` —— 它原来**断言了缺陷行为**（退出码 0） | **breaking** |
-| **SR-058** | `PROCESS_RUN` 超时的 `taskkill` 改 `%SystemRoot%\System32\taskkill.exe` **全限定**（不走 PATH/CWD） | 加固 |
-
-**门禁（实测）**：`wlwl-eval --lib` **922/0** · `wlwl-types` **146 + 5 + 9 + 11 / 0** · `wlwl-parser` **222/0**（含新契约）· `wlwl-std` **398 unit + 7 contract / 0** · `wlwl-ext` **12/0** · `wlwl-cli` **21 个 test 目标全绿**（含 `lsp_smoke` 订正）· 新契约：SR-030 6 例 · SR-045 6 例 · SR-039/040/041 10 例 · SR-047/048 11 例 · SR-052/054/058 · SR-055 3 例 · SR-057。
-
-**负向验证**：逐条把修复还原成缺陷形态 ⇒ 对应用例**必红**（SR-030 1 条 · SR-045 2 条 · 波 3 的 5 条 · 波 4 的 5 条），复原后全绿。⚠ 复原后必须**推 mtime**，否则 cargo 会复用上一轮的变异二进制（`Copy-Item` 会保留时间戳 —— 本轮踩过一次）。
-
-### 十九、主控亲手做的 4 条 P2（SR-022 / 023 / 028 / 031）
-
-> 派工的两个 agent（波 1 / 波 2）**撞 Token Plan 用量上限死在调研阶段、零代码改动**（与 §十八 开头同一结局）⇒ 这四条由**主控亲手实施**；开工前**请示顾问**，顾问**同意**三条裁决并追加 6 项**必须先做的核实**（往返实测 / panic 先例 / 消费方复查 / 编码复查 / 上限口径来源 / 调用点普查），**全部执行**（逐条见审计报告 §11.5）。**全部零新增 E/W 诊断码、全部带契约 + 负向验证。**
-
-| 条 | 变更 | 类别 |
-|---|---|---|
-| **SR-022** | `expect_specific` 的判别式比较**直接看 `self.peek()`**（不再 `clone()`）+ 「实际 token」的调试文本**只在错误分支**物化（修复前**每次调用**都白付一次 `format!` 分配 —— 全仓 **69** 个调用点） | 性能（**零行为改动**） |
-| **SR-023** | `±inf` 的源码形态取 `1e309` / `-1e309`（**能被解析器读回成同一个 `±inf`**）⇒ `wlwl fmt` 不再把 `1e999` 改写成**再也解析不了**的 `inf.0`；字面量的源码渲染**下沉到 `wlwl-ast::source`**（与 SR-028 共用一份实现） | 修复（**不改语言语义** ⇒ 零规范偏差） |
-| **SR-028** | `impl Display for Literal` **降级为 Debug 别名**（诊断形状，一眼可辨不是源码）+ 新增 `Literal::to_source() -> Option<String>`（可再解析的源码形态）；订正两处**失真注释**（`Interpolated` 的「归一成 `Literal::String`」· `TypeExpr` 的尖括号文法与陈旧阶段号）+ 修同文件两处 **GBK 乱码**；连带把 `TypeExpr::display()` 改成**方括号** | **breaking**（公共面输出变更） |
-| **SR-031** | `REPEAT` / `PAD_START` / `PAD_END` 的结果长度**在分配之前**判定：整数溢出 ⇒ `E0035`；超出 **64 MiB** 上限 ⇒ `E0035`（修复前是 **allocator abort**：无诊断、退出码无归属）；空串 `REPEAT` **短路**（O(1)，不是 O(n) 圈） | **breaking** |
-
-**破坏性申报（一致性册 §3.2：发布说明必须显式列出）**：
-
-1. **SR-031**：`REPEAT(s, n)` / `PAD_START(s, n, c)` / `PAD_END(s, n, c)` 的**结果长度超过 64 MiB**（`wlwl_eval::MAX_STRING_BYTES` = `wlwl_std::compress::MAX_DECOMPRESSED` —— **同值同源、不另立第三个数字**，`std.fs` 的 `MAX_WRITE_BYTES` 就是这么写的）⇒ 报 **`E0035`**（数值越界），**不再**让进程 abort。**迁移写法**：把 `n` 调小，或分段构造（`SUB` / `SLICE`）。
-   ⚠ **规范侧差异（登记，本轮不做）**：语言核心册 §10.5 的 `REPEAT` / `PAD_*` **只有签名、没有失败列** ⇒ 这个上限是**实现自定**的护栏（同 `MAX_CALL_DEPTH` 的体例）；且「结果长度超出上限」这一格**不在**规范 §11.3 的 `E0035` 行里（该行只写「整数运算溢出；浮点转整数越界」）⇒ **规范仓需补一行**（跨仓，本轮 push 授权不覆盖）。
-2. **SR-028**：`wlwl_ast::Literal` 的 `Display` 输出**变了**（原先「长得像源码但不是源码」⇒ 现在是 **Debug 形状**）⇒ 依赖旧形态的消费方改用新 API **`Literal::to_source()`**（可再解析的源码形态；`Interpolated` 与 `NaN` ⇒ `None`）。同批：`TypeExpr::display()` 的输出由**尖括号**改成**方括号**（`ARRAY<INTEGER>` → `ARRAY[INTEGER]`）—— 依据：语言核心册 §2.6 第 1 条「**容器类型用方括号，不用尖括号**」、第 2 条「`DICT<STRING, INTEGER>` 是**响亮的语法错**…**本规范不承认这两种形式**」；⇒ `impl/crates/wlwl-ast/tests/api_surface.rs` 的**四条**断言随之**翻转**（它们原先钉住旧的尖括号形态）。
-
-**新契约**（五条，全部带**负向验证**）：
-
-| 契约 | 例数 | 钉住什么 |
-|---|---|---|
-| `impl/crates/wlwl-parser/tests/sr022_expect_specific_contract.rs` | 3 | 线程局部**确定性工作量计数**（`expect_calls` / `debug_formats`，计量点收在**格式化原语内部**；**不看墙钟比值**，D13-092）：成功路径 `expect_calls > 0`（**证明计数器是活的**）且 `debug_formats == 0`；失败路径 `debug_formats == 1` 且报文**仍**指名实际 token |
-| `impl/crates/wlwl-formatter/tests/sr023_nonfinite_float_contract.rs` | 3 | `1e999` / `-1e999` 的格式化输出**能读回**、读回值恒为 `±inf`、**幂等**、**不含裸 `inf`**；有限浮点**逐字节不变** |
-| `impl/crates/wlwl-lexer/tests/no_float_literal_is_nan_contract.rs` | 2 | 词法层**产不出 `NaN`**（格式化器对 `NaN` 是 `expect` —— 靠这条不变量兜底）；溢出字面量给 `±inf` 而非 `NaN` |
-| `impl/crates/wlwl-ast/tests/sr028_literal_source_contract.rs` | 8 | `Display` == `Debug`；`to_source()` **能被解析器读回**（9 个字面量，含 `"` / 换行 / `$` 三个转义敏感形态）；`Interpolated` / `NaN` ⇒ `None`；负数是**同值不同节点**（§1.6 的实现注）；`TypeExpr::display()` 用方括号且**可再解析**；`src/lib.rs` **无 GBK 乱码** |
-| `impl/crates/wlwl-eval/tests/sr031_repeat_pad_limit_contract.rs` | 7 | 上限**同值同源**；超大重复次数 / 超上限 / `PAD_*` 超大目标 / 字节数算不出来 ⇒ **全是 `E0035`**；空串短路；正常规模**逐字不变**（负数 `PAD` 不改动、负重复次数仍是 `E0030`） |
-
-**门禁（实测，2026-12-08 · 本机）**：`wlwl-eval --lib` **922/0** · `wlwl-eval --test sr031_repeat_pad_limit_contract` **7/0** · `wlwl-ast`（含新契约 8 例）· `wlwl-parser`（含新契约 3 例）· `wlwl-lexer`（含新契约 2 例）· `wlwl-formatter`（含新契约 3 例）· `wlwl-types` · `wlwl-value` · `wlwl-std` **398 unit + 7 contract / 0** · `wlwl-ext` **12/0** · `wlwl-cli` **21 个 test 目标全绿**（含 `probe_suite` **196/196**）· `cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --workspace --all-targets -- -D warnings` **0 error**。
-
-⚠ **两处过程事实**（记下来免得下一个人重复踩）：① `wlwl-cli` 的 **`probe_suite` 首跑红了 1/196、复跑全绿** ⇒ 该套件含**时序敏感**用例（sleep / 死锁 / 并发）在满载机器上会偶发；本批的改动**全是确定性**的（无时间依赖）⇒ 判为**环境性偶发**，但**未拿到首跑那一条的用例名**（首跑输出被过滤掉了）⇒ 记此以备复核。② 本机跑 **`wlwl-eval` 全量集成测试约需 2 小时**（§11.2 已判定「本机全量门禁不可用」）⇒ 本批按「**只跑相关 target**」的门禁口径执行（`wlwl-eval --lib` + 新契约 + `wlwl-cli` + `wlwl-ext`），**全量验收仍归 CI 三平台**。
-
-**负向验证**（逐条把修复还原成缺陷形态 ⇒ 对应用例**必红**）：SR-022（成功路径的 `debug_formats` 由 0 变 **27** = 调用次数）· SR-023（输出变成 `LET(x, inf.0)` / `LET(x, -(0, inf.0))`）· SR-028（`Display` 那条 + `TypeExpr` 那两条）· SR-031（`REPEAT("ab", 100000000)` **真的分配 200 MB 并返回 Ok** ⇒ 「必须报 `E0035`」必红；**不是** abort ⇒ 负向验证本身安全）。复原后全绿。⚠ 复原后必须**推 mtime**，否则 cargo 会复用上一轮的变异二进制（`Copy-Item` 会保留时间戳 —— §十八 踩过一次）。
-
-### 二十一、CI 第 13 步的失败原因改成**机器可读**（2026-12-09 · 业主授权）
-
-> **为什么做**：`cargo-deny check` 从 #352 起一直是 CI 的**唯一**卡点（三平台同款
-> **0～1 秒**瞬时失败），而失败原因**只存在于 job 日志里** ⇒ 日志端点要鉴权 ⇒
-> 没人（包括本仓维护者）能自助读到 ⇒ 每一次都得靠人工复制那几行。
-
-**改法**（`.github/workflows/ci.yml` 的 `cargo-deny check` 一步，**只改这一步**）：
-① 全量输出 `tee` 到 `deny.log`（job 日志里仍留一份）；② 失败时把**每一行**用
-`::error::` 发成 **annotation** ⇒ annotation 可从 check-run 的 annotations 端点
-**无需鉴权**直接读到 ⇒ 以后任何门禁红了都能**自助定位**，不必再等人工贴日志。
-
-⚠ **刻意不做的事**：① **不猜根因**（不缓存公告库、不固定 `db-urls`、不改
-`deny.toml`）—— 四路排除（版本 / 配置 / 公告 / 锁文件）已做完，剩下的首要假设
-仍是**假设**；② **不改任何门禁的判定标准**；③ **不动其余步骤**。
-
-**本地自检（实测）**：用 Git Bash 按**与 run 块逐字一致**的形状跑两个分支 ——
-① 失败分支：`::error title=cargo-deny::…` **逐行发出**、退出码**原样传出**
-（EXIT=1）；② 成功分支：**不发**任何 annotation、EXIT=0。`ci.yml` 用
-`python -c "yaml.safe_load(...)"` 解析**通过**、改后的 run 块打印出来与预期一致。
-
-⚠ **2026-12-09 补记（第一次落地**没生效**，同一个 commit 家族里已修）**：上面这段
-自检**当时是不充分的** ⇒ 机制在 CI 上**一条 annotation 都没发出来** ⇒ 原因：
-**GitHub 的 bash 默认带 `-e`** ⇒ `cargo deny` 一失败，**整条管道直接中断步骤**
-⇒ 后面那圈 `::error::` **根本没跑到**。⇒ **本地自检脚本当时没在 `-e` 下跑**
-（脚本自己造了假 `cargo` ⇒ 第二个分支的替身被自己覆盖 ⇒ 另有一次假绿）⇒
-**自检必须复刻 runner 的 `-e` 语义**。⇒ **修法**：失败管道前 `set +e`、取回
-`${PIPESTATUS[0]}` 后 `set -e` 恢复、再发 annotation、最后 `exit "$status"`。
-**重验（本次）**：`bash -e` 下两个分支分别 EXIT=1（5 条 annotation 逐行发出）与
-EXIT=0（不发 annotation）✔。
-
-⚠ **另一条独立事实（与本条无关，外部原因）**：run #48316185390 的 **macOS 作业是
-`cancelled`**，annotation 写明「The job was not acquired by Runner of type hosted
-even after multiple attempts」+「Due to capacity constraints, jobs targeting
-macOS arm64 runners may experience longer queue times」⇒ **macOS 那一列的第 13 步
-结果未知**（不是 cargo-deny 判红）⇒ macOS runner 容量问题**另记**，不在本条范围。
-
-⚠ **本条只解决「失败原因不可见」**：`cargo-deny` 的**根因仍然未知**（四路排除
-已做完：版本 / 配置 / 公告 / 锁文件）⇒ 等下一次 run 的 annotation 到达即可定位。
-
-**门禁影响**：**无** —— 判定逻辑（`cargo deny --locked --all-features check`）
-与退出码语义**逐字未变**；只多了「把已有输出再发一份成 annotation」。
-
-### 二十、CI `cargo doc` 门禁的根因查到了并修掉（2026-12-08 · 与本批四条无关，但卡着所有人的 CI）
-
-> **起因**：上一批（`72fe344`）推送后查 CI 的 **jobs/steps API**（不需要鉴权、也不需要日志端点）⇒ **失败步骤直接读到了**。
-
-**事实**：run #48044654833（head `72fe344`）在三平台上**同款红在第 11 步 `cargo doc --no-deps -D warnings`**；而 `cargo-deny check`（第 13 步）在这次 run 里是 **skipped** —— **被前面红掉之后根本没跑**。⇒ 审计报告 §11.3.1 记的「`cargo-deny` 0～1 秒早退」是**更早**那批 run 的现象，**不能**套到这次。
-
-**根因（本机复现：exit 101 → 修完 exit 0）**：`impl/crates/wlwl-std/src/process.rs:215` 与 `:234` 的公开文档把 **`kill_tree`（私有函数）写成了 intra-doc 链接** `[`kill_tree`]` ⇒ `rustdoc::private_intra_doc_links` 在 `-D warnings` 下报错。⚠ **这两处是上一批 SR-058 引入的**（`taskkill` 全限定路径那条）⇒ **是我的责任**。
-
-**处置**：私有项**不写 intra-doc 链接** ⇒ 改普通代码跨度 + 就地写明「为什么不能写成链接」。**零行为改动**（只改注释）· 零新增码 · 提交 `9c1631d`。
-
-**门禁（实测）**：`RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps` **exit 0**（CI 同款命令）· `rustfmt --edition 2021 crates/wlwl-std/src/process.rs` 0 diff · `cargo clippy --locked -p wlwl-std --all-targets -- -D warnings` 0 error。
-
-⚠ **意义**：自 #352 起，**第 11 步之后**的 12 道门禁（含 `cargo-deny check`）**一次没跑过**；这一处修掉 ⇒ **第 13 步会第一次真正跑起来** ⇒ 若它红，那一次的输出就是此前一直缺的「可取的那几行」（`cargo-deny` 的原文输出）。
-
 ## [v0.12.1] — 2026-11-01（**正式版** · 第三方独立审计落地批 · **五处行为破坏性变更**）
 
 > ⚠ **本段是 `v0.12.1` 的正式版发布说明**（先前四个 `v0.12.1_rc*` 是同一版本线的
@@ -533,48 +8,6 @@ macOS arm64 runners may experience longer queue times」⇒ **macOS 那一列的
 > ⚠ **本版含五处可观察行为变更**（皆为「实现向规范收敛」⇒ 对**先前 RC 快照**而言
 > 是破坏性的）⇒ 按一致性册 §3.2 的要求，**发布说明必须显式列出** ⇒ 见「七、迁移写法」。
 > ⚠ **不留兼容开关**（业主拍板）⇒ 语义**一次性**切换。
-
-### ✅ 发布结果（**实测**，2026-11-01）
-
-**两仓 push → 两仓 CI 全绿 → 打 tag → Release 全绿 → 发行包实测复核**，逐项读数如下。
-
-| 环节 | 读数 |
-|---|---|
-| 规范仓 push | `d6d90c3..b866ea9`（`main`） |
-| 实现仓 push | `b36fb88..ac6e841`（`main`） |
-| 规范仓 CI（spec-check **run #43**） | **completed / success** |
-| 实现仓 CI（**run #350**，head `ac6e841`） | **completed / success** |
-| **规范仓 tag** | **`v1.0.4`**（附注 tag，指向 `b866ea9`）—— 按规范仓「发布点序列」的既有体例（`v1.0.0`…`v1.0.3` 已发）⇒ 本批落在**未发的 `v1.0.4` 候选**上，**不另起版本号** |
-| **实现仓 tag** | **`v0.12.1`**（附注 tag，指向 `ac6e841`）—— **正式版**（无 `rc` 后缀 ⇒ `prerelease` 表达式为 false） |
-| Release **run #48** | **completed / success，10/10 job 全 success**：`version guard` ✅ · 五平台 `build` ✅（linux-gnu x64/arm64 · apple-darwin x64/arm64 · windows-msvc）· `generate SBOM` ✅ · `spec conformance suite` ✅ · `cosign keyless sign` ✅ · `github release` ✅ |
-| **版本守卫** | tag `v0.12.1` ↔ `impl/Cargo.toml` 的 `0.12.1` **逐字相等**（守卫 success） |
-| **release 实体**（`GET /releases/tags/v0.12.1`） | `id` **`430443148`** · `draft: false` · **`prerelease: false`（正式版）** · `published_at 2026-11-01T09:11:20Z` · **6 个资产** |
-
-**资产清单（6 个）**：`sbom.json`（80405 B）· `wlwl-v0.12.1-x86_64-unknown-linux-gnu.tar.xz`（6786284 B）·
-`wlwl-v0.12.1-aarch64-unknown-linux-gnu.tar.xz`（6400256 B）· `wlwl-v0.12.1-x86_64-apple-darwin.tar.xz`（6667064 B）·
-`wlwl-v0.12.1-aarch64-apple-darwin.tar.xz`（6288880 B）· `wlwl-v0.12.1-x86_64-pc-windows-msvc.zip`（7802213 B）。
-
-#### 发行包实测复核（**下载回来跑，不是只看 job 绿**）
-
-- **下载**：Windows zip 经 API 资产端点取回，**7802213 B** —— 与 release 报的字节数**逐字一致**；
-  `SHA256 = 7b8c9650276a3f662ef9d7ba6aa778382a7977e0269ff43dc1cc54420ff8e545`。
-- **二进制自报版本**：`wlwl --version` ⇒ **`wlwl 0.12.1`**（与 tag 基版本一致）。
-- **包布局**：顶层含 `wlwl.exe` / `lib/` / `wlwl-skill/` / `examples/` / `CHANGELOG.md` / `README.md` /
-  `LICENSE` / `SOURCE_HASH` / `wlwl-src.tar.gz`；`lib/` 下 = `stdlib/`（**6 个 R1 源文件**）+
-  `wlwl_tls.dll`（2077696 B）+ `ABI_VERSION`（`2`，2 字节）+ `SHA256SUMS`（79 B）；
-  ⚠ **无 `wlwl-tls/` 目录**（rc4 的「库文件归 `lib/`」布局保持）。
-- **`SHA256SUMS` 的 CRLF 缺陷仍保持修好**：原始字节 **CR = 0 / LF = 1**、**末字节 `0x0A`** ⇒ **纯 LF**；
-  文件内声明的哈希 `202379c2…3599b` 与实际 `wlwl_tls.dll` 的 SHA256 **逐字相等**（`match = True`）。
-- **五处行为修复在发行版二进制上逐条复验**（用审计方的探针跑）：
-  `LEN(["a": 1, "a": 2])` = **1**、`KEYS` = `[a]`、查值 = **2**（折叠生效）·
-  `SUB("abc", -9, 1)` = **`""`**（负越界取空）· `LINEAR_FIT([1,2,3],[1,1,1])` = **`NULL`** ·
-  `PATH_JOIN("/a","b")` = **`"/a/b"`**、`PATH_JOIN("/","b")` = **`"/b"`** ·
-  `b"a${b}c"` = **`[97, 36, 123, 98, 125, 99]`**（字节串 `${` 按字面）。
-- **审计套件跑发行版二进制**：`VALUE SUITES : pass=1812 fail=6 divergence=2` · `DIAG CASES : pass=61 fail=1`
-  —— 与本地验证构建**逐条一致**；那 6+1 条全是审计方**钉住旧行为**的断言
-  （`dict.dupkey.lookup.first` / `dict.dupkey.keys.dup` / `char_at.oob.neg` / `sub.neg_oob.clamped` /
-  `join.leading_slash.impl` / `join.leading_slash.only` / 诊断用例 `d_bytes_interp`），
-  残余 2 条 divergence 是审计方的两条误读（`module_ref.hidden.present.spec` / `form.shape.spec`）。
 
 ### 一、这批的来源与复核结论
 
@@ -1549,13 +982,13 @@ version)` job **结论 success**（run #44 里 3 个实际步骤全 success：ch
 ⚠ **本轮不改那条断言**（改了就没有守卫了）；⚠ **本轮也不动 `release.yml` 的 `FLAKY_EXIT_CODE`**（那是**策略裁决**，须业主明确指示）。⚠ **下一步的形状（待业主拍板）**：既然本机复现不出，**决定性的一步是「在 CI 上把泄漏的持有者点名」** —— 即加一条**只在 CI 跑**的临时探针：当 `delta != 0` 时用 `NtQuerySystemInformation(SystemExtendedHandleInformation)` **把本进程的句柄表连类型带路径 dump 出来** ⇒ CI 日志里直接写出那个多出来的句柄是什么（文件？事件？子进程？）、指向哪里。
 
 完整变更清单见本文件「[v0.12.1 收口 · 文档同步 + 探针归档]」与「[v0.12.1 收口]」两段；
-构建方案与逐项读数见仓内 `docs/history/wlwl-v0.12.1-build-plan.md`（随源码 tarball 走）。
+构建方案与逐项读数见仓内 `docs/plan/wlwl-v0.12.1-build-plan.md`（随源码 tarball 走）。
 
 ---
 
 ## [v0.12.1 收口 · 文档同步 + 探针归档] — 2026-10-30（CI run #331 全绿 · README 四处误述订正 · 规范参考载体头部对齐 v1.0.4 · 9 个探针整目录归档为单 md）
 
-**本段 = 收口批之后的**文档同步 + 归档**（**零代码改动**）。计划与坐标见 `docs/history/wlwl-v0.12.1-build-plan.md` §13.2 / §13.7。
+**本段 = 收口批之后的**文档同步 + 归档**（**零代码改动**）。计划与坐标见 `docs/plan/wlwl-v0.12.1-build-plan.md` §13.2 / §13.7。
 
 ### 事件
 
@@ -1600,7 +1033,7 @@ version)` job **结论 success**（run #44 里 3 个实际步骤全 success：ch
 3. ⇒ 留着只是**两份会漂移的同源文件** —— **而它已经漂移过了**（下一节）。
 
 ⇒ **可重跑的证据仍在仓内**：`impl/tests/probe/cases/P121_probe_*/main.wll`（9 份，逐字相同）+ 同目录 `expect.json`（断言）⇒ 门禁 `cargo test --locked -p wlwl-cli --test probe`（`EXPECTED_CASE_COUNT = 196`）。
-⇒ **需求清单的承诺同步改**（`docs/history/wlwl-迁移需求清单.md`）：§J-3 第 3 条与附录 A 的路径指向**归档件 + 可跑夹具**两处，附录 B 的**复现命令改成指向 `impl\tests\probe\cases\`**（新命令**已实测跑通**：p01 / p13 ⇒ exit 0）⇒ 「可直接作为新成员的上手材料与回归基线」这条承诺**仍然成立**，只是路径换了。
+⇒ **需求清单的承诺同步改**（`docs/plan/wlwl-迁移需求清单.md`）：§J-3 第 3 条与附录 A 的路径指向**归档件 + 可跑夹具**两处，附录 B 的**复现命令改成指向 `impl\tests\probe\cases\`**（新命令**已实测跑通**：p01 / p13 ⇒ exit 0）⇒ 「可直接作为新成员的上手材料与回归基线」这条承诺**仍然成立**，只是路径换了。
 ⚠ 需求清单是**外部提出**的原文 ⇒ 本轮**只加「订正」批注**（文首一节 + §J-3 + 附录 A/B），**不重写 TinyPage 侧的措辞**。
 
 ### ⚠ 探针漂移（新发现 · 归档时实测）
@@ -1649,7 +1082,7 @@ version)` job **结论 success**（run #44 里 3 个实际步骤全 success：ch
 
 ## [v0.12.1 收口] — 2026-10-30（文档 / 技能包 · 规范仓 v1.0.4 落表 · 附录 A 抄回 · 全量门禁 · 三条实测缺陷修复 + 一条基线重生成）
 
-**本段 = 收口批**：**W-34**（文档 / 技能包）+ **W-35′**（登记 + 附录 A 抄件 + 全量门禁）+ 规范仓 **v1.0.4**（D-21 公共面 58 项 + D-22 `E0014` 触发条件补全）。计划与坐标见 `docs/history/wlwl-v0.12.1-build-plan.md` §4 / §11.1 / §11.2 五步 / §13。
+**本段 = 收口批**：**W-34**（文档 / 技能包）+ **W-35′**（登记 + 附录 A 抄件 + 全量门禁）+ 规范仓 **v1.0.4**（D-21 公共面 58 项 + D-22 `E0014` 触发条件补全）。计划与坐标见 `docs/plan/wlwl-v0.12.1-build-plan.md` §4 / §11.1 / §11.2 五步 / §13。
 
 ### 事件
 
@@ -1706,7 +1139,7 @@ version)` job **结论 success**（run #44 里 3 个实际步骤全 success：ch
 
 ## [v0.12.1 开工 · 第十一波] — 2026-10-29（W-25 中间件原语：限流 / 规则热加载 / 审计 / 真实 IP;公共面 +3 成员）
 
-**本段 = 第十一波**：**W-25**（D-3 / D-5 / D-6 / D-7）+ CI run #328 结论落档。计划与坐标见 `docs/history/wlwl-v0.12.1-build-plan.md` §4（工作项）/ §11.1（落地清单）/ §13（接替手册）。
+**本段 = 第十一波**：**W-25**（D-3 / D-5 / D-6 / D-7）+ CI run #328 结论落档。计划与坐标见 `docs/plan/wlwl-v0.12.1-build-plan.md` §4（工作项）/ §11.1（落地清单）/ §13（接替手册）。
 
 ### 事件
 
@@ -1744,7 +1177,7 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 
 ## [v0.12.1 开工 · 第十波] — 2026-10-29（`std.http` 四节之三：路由 / 静态文件 / 客户端;公共面 +11 成员）
 
-**本段 = 第十波**：`std.http` 的剩余三节（W-18 / W-19 / W-20）。计划与坐标见 `docs/history/wlwl-v0.12.1-build-plan.md` §4（工作项）/ §11.1（落地清单）。
+**本段 = 第十波**：`std.http` 的剩余三节（W-18 / W-19 / W-20）。计划与坐标见 `docs/plan/wlwl-v0.12.1-build-plan.md` §4（工作项）/ §11.1（落地清单）。
 
 ### 事件
 
@@ -1801,7 +1234,7 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 
 ## [v0.12.1 开工 · 第九波] — 2026-10-29（3 个 PHASE + 1 项欠账单独处理;公共面 +8 个成员）
 
-**本段 = 第九波**：**接管后的第一波**（4 个 agent 并行，文件面零重叠）。计划与坐标见 `docs/history/wlwl-v0.12.1-build-plan.md` §4（工作项）/ §11.1（落地清单）/ §13（接替手册）。
+**本段 = 第九波**：**接管后的第一波**（4 个 agent 并行，文件面零重叠）。计划与坐标见 `docs/plan/wlwl-v0.12.1-build-plan.md` §4（工作项）/ §11.1（落地清单）/ §13（接替手册）。
 
 ### 事件
 
@@ -1851,7 +1284,7 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 
 ## [v0.12.1 开工 · 第八波] — 2026-10-29(门禁补跑 —— 修 CI run #323 的 clippy 红;零语义改动)
 
-**本段 = 第八波**：不是新工作项，而是**把 CI 跑红的 13 处 clippy lint 修掉**（**零语义改动**）**并把 clippy 补进本地门禁清单**。事件与坐标见 `docs/history/wlwl-v0.12.1-build-plan.md` **§13.2「CI 实况」**。
+**本段 = 第八波**：不是新工作项，而是**把 CI 跑红的 13 处 clippy lint 修掉**（**零语义改动**）**并把 clippy 补进本地门禁清单**。事件与坐标见 `docs/plan/wlwl-v0.12.1-build-plan.md` **§13.2「CI 实况」**。
 
 ### 事件
 
@@ -1907,7 +1340,7 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 
 ## [v0.12.1 开工 · 第七波] — 2026-10-29(1 个 PHASE + 1 项补做;多 agent 并行)
 
-**本段 = 第七波**：**W-32**（`wlwl check` 两条静态规则 · G-2）+ **G-4①**（模块私有成员 · 实为**证伪结案**），两个 agent 文件面零重叠。计划原文见 `docs/history/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§13「接替执行手册」**。
+**本段 = 第七波**：**W-32**（`wlwl check` 两条静态规则 · G-2）+ **G-4①**（模块私有成员 · 实为**证伪结案**），两个 agent 文件面零重叠。计划原文见 `docs/plan/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§13「接替执行手册」**。
 
 ### 落地清单
 
@@ -1933,7 +1366,7 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 
 ## [v0.12.1 开工 · 第六波] — 2026-10-28(2 个 PHASE 落地;多 agent 并行)
 
-**本段 = 第六波的 2 个 PHASE**（计划 §13.4「再随后」里的 **W-33 / W-30**，文件面零重叠 ⇒ 真并行 2）。计划原文见 `docs/history/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§13「接替执行手册」**。
+**本段 = 第六波的 2 个 PHASE**（计划 §13.4「再随后」里的 **W-33 / W-30**，文件面零重叠 ⇒ 真并行 2）。计划原文见 `docs/plan/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§13「接替执行手册」**。
 
 ### 落地清单（2 项）
 
@@ -1963,7 +1396,7 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 
 ## [v0.12.1 开工 · 第五波] — 2026-10-28(2 个 PHASE 落地;多 agent 并行)
 
-**本段 = 第五波的 2 个 PHASE**（计划 §13.4「随后批」里本轮做的两项 —— **W-15 / W-29**，文件面零重叠 ⇒ 真并行 2）。计划原文见 `docs/history/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§13「接替执行手册」**。
+**本段 = 第五波的 2 个 PHASE**（计划 §13.4「随后批」里本轮做的两项 —— **W-15 / W-29**，文件面零重叠 ⇒ 真并行 2）。计划原文见 `docs/plan/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§13「接替执行手册」**。
 
 ### 落地清单（2 项）
 
@@ -1993,7 +1426,7 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 
 ## [v0.12.1 开工 · 第四波] — 2026-10-28(2 个 PHASE 落地;多 agent 并行)
 
-**本段 = 第四波的 2 个 PHASE**（计划 §13.4「随后批」的前两项 —— **W-11 / W-14**，文件面零重叠 ⇒ 真并行 2）。计划原文见 `docs/history/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§13「接替执行手册」**。
+**本段 = 第四波的 2 个 PHASE**（计划 §13.4「随后批」的前两项 —— **W-11 / W-14**，文件面零重叠 ⇒ 真并行 2）。计划原文见 `docs/plan/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§13「接替执行手册」**。
 
 ### 落地清单（2 项）
 
@@ -2017,7 +1450,7 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 
 ## [v0.12.1 开工 · 第三波] — 2026-10-28(3 个 PHASE 落地;多 agent 并行)
 
-**本段 = 第三波的 3 个 PHASE**（计划 §13.4「优先批」三项 —— 业主 2026-10-28 12:36 裁决 **D2 / D3 / D4a** 的落地）。计划原文见 `docs/history/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§13「接替执行手册」**。
+**本段 = 第三波的 3 个 PHASE**（计划 §13.4「优先批」三项 —— 业主 2026-10-28 12:36 裁决 **D2 / D3 / D4a** 的落地）。计划原文见 `docs/plan/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§13「接替执行手册」**。
 
 ### 落地清单（3 项）
 
@@ -2045,7 +1478,7 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 
 ## [v0.12.1 开工 · 第二波] — 2026-10-28(5 个 PHASE 落地;多 agent 并行)
 
-**本段 = 第二波的 5 个 PHASE。** 计划原文见 `docs/history/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§11「收尾交接」**。
+**本段 = 第二波的 5 个 PHASE。** 计划原文见 `docs/plan/wlwl-v0.12.1-build-plan.md`;本波的地位与交接见该文档 **§11「收尾交接」**。
 
 ### 落地清单（5 项）
 
@@ -2084,7 +1517,7 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 ## [v0.12.1 开工 · 第一波] — 2026-10-27(7 个工作项落地;多 agent 并行)
 
 **本段 = 第一波实现落地的记录(实现侧)。** 计划原文见
-`docs/history/wlwl-v0.12.1-build-plan.md`;本波的组织方式与未完项见该文档
+`docs/plan/wlwl-v0.12.1-build-plan.md`;本波的组织方式与未完项见该文档
 **§11「收尾交接」**。
 
 ### 落地清单(7 项 + W-01 基线)
@@ -2141,8 +1574,8 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 ## [v0.12.1 立项（重做）] — 2026-10-27(迁移需求清单 60 条**全量落地**;**计划阶段**,未动代码)
 
 **本段 = 对外需求清单的逐条裁决结果,不是实现落地。** 计划原文见
-`docs/history/wlwl-v0.12.1-build-plan.md`(57 条需求编号 → **28 个工作项 / 7 个批次 / 4 个波次**);
-需求来源见 `docs/history/wlwl-迁移需求清单.md`(TinyPage 迁移项目提出)。
+`docs/plan/wlwl-v0.12.1-build-plan.md`(57 条需求编号 → **28 个工作项 / 7 个批次 / 4 个波次**);
+需求来源见 `docs/plan/wlwl-迁移需求清单.md`(TinyPage 迁移项目提出)。
 
 ⚠ **本段取代同日 08:13 的那一版**(commit `198e1ec`,已被 `9bd0f46` 删除)。三处方向变更:
 
@@ -2221,7 +1654,7 @@ Windows：`cargo fmt --all -- --check` **0 diff** · `cargo clippy --locked --wo
 
 ### Changed（文档）
 
-- **新建** `docs/history/wlwl-v0.12.1-build-plan.md`(本轮计划全文,含 TLS 扩展架构章、
+- **新建** `docs/plan/wlwl-v0.12.1-build-plan.md`(本轮计划全文,含 TLS 扩展架构章、
   多 agent 并行编排章、规则侧条款级清单、60 条逐条台账)。
 - **`docs/plan/` 的 v0.12.0 三件 + v1.0 对齐审计**整份原文 `git mv` 归档至 `docs/history/`;
   `docs/plan/README.md` 同步更新索引与「文件去哪了」表。

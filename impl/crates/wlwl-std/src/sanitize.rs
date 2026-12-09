@@ -114,13 +114,6 @@ pub(crate) fn escape_str(s: &str) -> String {
 ///
 /// **全函数**:加固把 `<` 全部消掉之后,输出里唯一的 `<` 是本成员自己写的开标签,
 /// 任何输入都无法终止 script data 状态 ⇒ **没有任何值能让它出错**。
-///
-/// ⚠ **字典的键也在「值」之内**(审计 SR-019):语言层允许三种键(§2.1
-///   `STRING` / `INTEGER` / `INSTANCE`),而共享的 std 边界
-///   (`crate::json::value_to_json`)**只收 `STRING` 键** ⇒ 含整数键的字典
-///   (一个**合法值**!)会拿到原生诊断 `E0030` ⇒ 违 §13.4 的硬承诺。
-///   ⇒ 本成员**本地**把非 `STRING` 键序列化成 JSON 对象键(见
-///   `json_key_text`),**不动** `std.json` 的共享语义。
 pub fn html_sanitize_script(
     host: &mut dyn StdHost,
     args: Vec<Value>,
@@ -128,9 +121,7 @@ pub fn html_sanitize_script(
     if args.len() != 1 {
         return Err(arity(host, "HTML_SANITIZE_SCRIPT", args.len(), 1));
     }
-    // ⚠ 键归一在**前**:非 `STRING` 键 ⇒ JSON 对象键(本地规则)⇒ 合法值
-    //   不再拿到原生诊断(§13.4「没有任何值能让它出错」)。
-    let json = crate::json::value_to_json(&json_key_normalized(&args[0]))
+    let json = crate::json::value_to_json(&args[0])
         .map_err(|(code, msg)| host.diag(code, format!("HTML_SANITIZE_SCRIPT: {msg}")))?;
     let text = serde_json::to_string(&json)
         .map_err(|e| host.diag(ErrorCode::E0071, format!("HTML_SANITIZE_SCRIPT: {e}")))?;
@@ -138,113 +129,6 @@ pub fn html_sanitize_script(
         "<script type=\"application/json\">{}</script>",
         harden_for_script(&text)
     ))))
-}
-
-// ── §13.4 的键归一(审计 SR-019)────────────────────────────────────
-//
-// 「**失败口径:全函数,且不因内容失败。** …… **没有任何值能让它出错**」
-// (规范 §13.4)是**硬承诺** ⇒ 一条「合法值拿到原生诊断」的路都堵不住 ⇒
-// 只能**修实现**。
-//
-// 语言层的字典键域是**封闭**的三型(§2.1):`STRING` / `INTEGER` / `INSTANCE`
-// (`wlwl-eval` 的 `dict_key_type_gate` 就放行这三型)⇒ 「含整数键的字典」是
-// 一个**合法值**。而 JSON 对象键**只能是字符串** ⇒ 键必须被**序列化**成
-// 文本,而不是被拒。
-//
-// ⚠ **本轮只修 sanitize 侧**:`crate::json::value_to_json` 是 `std.json`
-//   (`STRINGIFY` / `PARSE`)等**共享**的,改它的语义会改掉 `std.json` 的
-//   可观察行为 ⇒ 键归一是**本成员本地**的一层。
-
-/// 一个字典键的 **JSON 对象键**文本(§2.1 的三型键)。
-///
-/// | 键 | JSON 对象键 | 理由 |
-/// |---|---|---|
-/// | `STRING` | 原样 | 既有行为**一字不变** |
-/// | `INTEGER` | 十进制文本(`1` ⇒ `"1"`) | JSON 无整数键 ⇒ 用十进制文本 |
-/// | `INSTANCE` | 实例的 **display 文本**(`<C instance>[2 fields]`) | JSON 无实例 |
-///
-/// ⚠ **为什么实例用 display 文本**(JSON 无对应物,必须自己定一个形态):
-///
-/// 1. **恒等 / 确定性**:同一输入**恒等**输出(跑两次逐字节相同)—— display
-///    文本只由「类名 + 字段数」决定,不含任何随运行变化的成分;
-/// 2. **不泄露内存地址**:display 文本里没有地址(刻意不用 `Rc::as_ptr` ——
-///    地址既不可复现,又是信息泄露);
-/// 3. **不让任何值失败**:渲染永不失败(§13.4 的硬承诺)。
-///
-/// ⚠ 域外键(理论上进不来 —— 键域是封闭的三型)⇒ `None` ⇒ 原样保留,
-///   让下游照旧报既有诊断。
-fn json_key_text(k: &Value) -> Option<String> {
-    match k {
-        Value::String(s) => Some(s.clone()),
-        Value::Integer(i) => Some(i.to_string()),
-        Value::Instance { .. } => Some(k.display()),
-        _ => None,
-    }
-}
-
-/// 在**本对象内**取一个未被占用的键文本。
-///
-/// ⚠ **为什么需要它**:两个**不同**的实例(同类、同字段数)的 display 文本
-///   相同 ⇒ 若都直接用 display 文本,JSON 对象里会出现**重复键** ⇒ 解析时
-///   后者覆盖前者 ⇒ **数据丢失**。⇒ 后出现者追加 `#2` / `#3`…
-///
-/// ⚠ **字符串键优先**:字符串键的文本**一字不动**(既有行为),冲突由
-///   非字符串键让位。
-fn unique_key_text(base: &str, taken: &mut Vec<String>) -> String {
-    if !taken.iter().any(|t| t == base) {
-        taken.push(base.to_string());
-        return base.to_string();
-    }
-    let mut n = 2usize;
-    loop {
-        let cand = format!("{base}#{n}");
-        if !taken.iter().any(|t| t == &cand) {
-            taken.push(cand.clone());
-            return cand;
-        }
-        n += 1;
-    }
-}
-
-/// 键归一:把字典的**非 `STRING` 键**改写成字符串键。
-///
-/// ⚠ **只改键**;值那一侧一个字都不动 ⇒ 值侧的可接受性与既有诊断
-///   (闭包等非数据值 ⇒ `E0030`)逐字不变。
-fn json_key_normalized(v: &Value) -> Value {
-    match v {
-        Value::Array(items) => Value::Array(items.iter().map(json_key_normalized).collect()),
-        Value::Dict(inner) => {
-            let entries = inner.entries();
-            // ① 字符串键**先**占位(它们的文本一字不动)。
-            let mut taken: Vec<String> = entries
-                .iter()
-                .filter_map(|(k, _)| match k {
-                    Value::String(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .collect();
-            let mut out = Vec::with_capacity(entries.len());
-            for (k, val) in entries {
-                let val = json_key_normalized(val);
-                match k {
-                    // 字符串键:文本**一字不动**(既有行为)—— 它已在 `taken` 占位。
-                    Value::String(s) => out.push((Value::String(s.clone()), val)),
-                    _ => match json_key_text(k) {
-                        Some(base) => {
-                            let text = unique_key_text(&base, &mut taken);
-                            out.push((Value::String(text), val));
-                        }
-                        // 域外键 ⇒ 原样保留(下游照旧报既有诊断)。
-                        None => out.push((k.clone(), val)),
-                    },
-                }
-            }
-            Value::dict(out)
-        }
-        // `OK(v)` 仍是一层包装(边界会解包它)⇒ 键归一进内层。
-        Value::Ok(inner) => Value::Ok(Box::new(json_key_normalized(inner))),
-        other => other.clone(),
-    }
 }
 
 /// 把 JSON 文本加固到可安全内联进 `<script>`(规范 §13.4)。
@@ -743,61 +627,5 @@ mod tests {
         // 空串与纯 ASCII 是恒等(除五个字符外)。
         assert_eq!(harden_for_script(""), "");
         assert_eq!(harden_for_script("abc123"), "abc123");
-    }
-
-    // ── §13.4 键归一(审计 SR-019)────────────────────────────────
-    //
-    // 「**没有任何值能让它出错**」⇒ 含 `INTEGER` / `INSTANCE` 键的字典是
-    // **合法值** ⇒ 必须被**序列化**成 JSON 对象键,而不是被拒。
-
-    use super::{json_key_normalized, json_key_text, unique_key_text};
-    use wlwl_value::Value;
-
-    #[test]
-    fn script_integer_key_becomes_decimal_text() {
-        assert_eq!(
-            json_key_text(&Value::Integer(1)),
-            Some("1".to_string()),
-            "an INTEGER key must serialize to its decimal text"
-        );
-        assert_eq!(json_key_text(&Value::Integer(-42)), Some("-42".to_string()));
-    }
-
-    #[test]
-    fn script_string_key_is_untouched() {
-        assert_eq!(
-            json_key_text(&Value::String("a".into())),
-            Some("a".to_string())
-        );
-    }
-
-    #[test]
-    fn script_key_normalization_keeps_insertion_order_and_texts() {
-        let v = Value::dict(vec![
-            (Value::String("b".into()), Value::Integer(1)),
-            (Value::Integer(2), Value::String("x".into())),
-            (Value::String("a".into()), Value::Integer(3)),
-        ]);
-        let norm = json_key_normalized(&v);
-        let keys: Vec<String> = norm
-            .as_dict_entries()
-            .expect("normalized value is a dict")
-            .iter()
-            .map(|(k, _)| k.display())
-            .collect();
-        // 插入序不变;字符串键一字不动;整数键 ⇒ 十进制文本。
-        assert_eq!(
-            keys,
-            vec!["b".to_string(), "2".to_string(), "a".to_string()]
-        );
-    }
-
-    #[test]
-    fn script_key_conflict_gets_a_deterministic_suffix() {
-        let mut taken = vec!["1".to_string()];
-        // 字符串键优先 ⇒ 冲突由非字符串键让位。
-        assert_eq!(unique_key_text("1", &mut taken), "1#2");
-        assert_eq!(unique_key_text("1", &mut taken), "1#3");
-        assert_eq!(unique_key_text("2", &mut taken), "2");
     }
 }

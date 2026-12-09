@@ -14,11 +14,8 @@
 //! 2. **不碰内建返回类型**。注册表结构化签名归 A6′(Step 5),在此之前
 //!    内建调用一律返回 `Dynamic` —— 所以 A3 只能抓到**用户定义的、带注解
 //!    的**函数边界,抓不到内建。这是范围裁剪,不是缺陷。
-//! 3. **不报未定义名字**。未定义名字是**运行期 `E0020`**(规范 §11.2 码表
-//!    「名字错误」),静态 pass 重复报会让一个问题出两张诊断。
-//!    ⚠ [SR-038 同族 · 2026-12-06] 原注写「那由 parser 的 `lint` pass 负责
-//!    (`W0001`)」—— 与实现不符:`wlwl_parser::lint` 只发 `W0010` / `W0011` /
-//!    `W0012`,`W0001` 是 `wlwl-cli` 的**清单体检**码(位置 `0:0`)。
+//! 3. **不报未定义名字**。那由 parser 的 `lint` pass 负责(`W0001`),
+//!    静态 pass 重复报会让一个问题出两张诊断。
 //!
 //! # 与运行时 `E0033` 的关系
 //!
@@ -1012,58 +1009,6 @@ pub const HOST_SUSPEND_MEMBERS: [&str; 5] = [
 ///   它的作用是让机器(编辑器 / CI)能**按名字**认出这条提示。
 pub const SHARED_MUTABLE_BINDING: &str = "shared-mutable-binding";
 
-// ── [SR-044] 并发契约分析的**确定性工作量计数** ────────────────────
-//
-// 三条硬要求(同 `wlwl-eval/tests/complexity_cost_contract.rs` 的体例):
-//
-// ① **不用墙钟比值** —— 读数是「函数体被走查了多少次」这种**可复算**的量。
-// ② **计量点收在被测结构内部** —— 计量点在**展开发生处**
-//    (`ConcurrencyAnalyzer::expand_fn`),不是**调用点**:在调用点计数的话,
-//    把内部实现换掉也照样看不见工作量变化。
-// ③ **线程局部** —— `cargo test` 的用例**并行**跑,全局计数会被别的用例搅浑。
-
-/// [SR-044] 并发契约分析的**确定性工作量计数**。
-///
-/// ⚠ **线程局部,不是 `static`**(同 `wlwl_value::ValueWorkCounters` 的体例)
-///   —— `cargo test` 的用例**并行**跑,全局计数会被别的用例搅浑 ⇒ 每个用例
-///   只看见自己那次运行的工作量。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ConcurrencyWorkCounters {
-    /// **命名函数的函数体**被走查的次数。
-    ///
-    /// ⚠ 计量点在**展开发生处**(`ConcurrencyAnalyzer::expand_fn`):一次
-    ///   「按名调用 ⇒ 走查那个函数的体」记 1。
-    /// ⚠ **递归护栏挡下的那次不算** —— 那次函数体**根本没走查**。
-    /// ⚠ 只覆盖**按名展开**这条路径(SR-044 的成本所在);`SPAWN` / `SCOPE` /
-    ///   `TEST_BUBBLE` / `TIMEOUT` 的实参体**不在此计数内** —— 那四条路径
-    ///   每个调用点至多走查一次,不是本缺陷的成本源。
-    pub named_fn_body_walks: u64,
-}
-
-thread_local! {
-    static CONCURRENCY_WORK: std::cell::Cell<ConcurrencyWorkCounters> =
-        std::cell::Cell::new(ConcurrencyWorkCounters::default());
-}
-
-/// 读**当前线程**的并发契约分析工作量计数。**只给测试与基准读**。
-pub fn concurrency_work_counters() -> ConcurrencyWorkCounters {
-    CONCURRENCY_WORK.with(|c| c.get())
-}
-
-/// 清零**当前线程**的并发契约分析工作量计数。**只给测试与基准读**。
-pub fn reset_concurrency_work_counters() {
-    CONCURRENCY_WORK.with(|c| c.set(ConcurrencyWorkCounters::default()));
-}
-
-/// 累加一次「命名函数体被走查」—— **计量点**(在展开发生处)。
-fn note_named_fn_body_walk() {
-    CONCURRENCY_WORK.with(|c| {
-        let mut w = c.get();
-        w.named_fn_body_walks += 1;
-        c.set(w);
-    });
-}
-
 /// [W-32 / G-2] 两条静态并发规则的**唯一**入口。
 ///
 /// 与类型检查(`check_program_with_options`)**分开**是有意的:这两条是
@@ -1122,42 +1067,10 @@ impl WalkCtx {
 
 /// 一个**任务实例**的走查状态(规则 ② 用)。
 struct TaskFrame {
-    /// 这个任务帧的**唯一编号**。
-    ///
-    /// ⚠ [SR-044] 记忆化键的**一维**:同一个函数在**不同任务帧**里展开时,
-    ///   规则 ② 的记账**落点不同**(各自的任务帧)⇒ 不能共用一次展开 ⇒
-    ///   编号必须能把帧**逐个**区分开。
-    id: u64,
     /// 这个任务体引用到的**模块顶层 `LET MUT`** 名字。
     refs: std::collections::BTreeSet<String>,
     /// 这个任务体**内部**绑定的名字(遮蔽 ⇒ 不计入)。
     locals: HashSet<String>,
-}
-
-/// [SR-044] 一次「按名展开」的**记忆化键**。
-///
-/// ⚠ 键里的每一维都**必须**在,因为它决定了「这次展开会做什么」:
-///
-/// * `name` —— 展开的是**哪个**函数体。
-/// * `depth` —— 嵌套深度 ⇒ 决定「宿主挂起点成员在任务体之外」(规则 ①)
-///   的判定(深度 ≥ 1 ⇒ 报)。
-/// * `in_bubble` —— 时钟气泡豁免(规则 ①)。
-/// * `fn_stack` —— **递归护栏**判的是「这个名字在不在当前展开栈里」⇒
-///   同一个函数在**不同的栈**下护栏结果可能不同(栈里有它 ⇒ 不展开)⇒
-///   少了这一维就会把「该展开的那一次」当成「已展开」跳过 ⇒ **漏报**。
-/// * `task_frame` —— 规则 ② 的记账落点(见 [`TaskFrame::id`])。
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct ExpandKey {
-    /// 被展开的函数名。
-    name: String,
-    /// 展开点的嵌套深度(`None` = 不在任何任务体帧内)。
-    depth: Option<u32>,
-    /// 展开点是否在**时钟气泡**内。
-    in_bubble: bool,
-    /// 展开点所在的**展开栈**(当前正在展开的命名函数序列)。
-    fn_stack: Vec<String>,
-    /// 展开点所在的**最内层任务帧**编号(不在任何任务体内 ⇒ 0)。
-    task_frame: u64,
 }
 
 /// [W-32 / G-2] 两条规则的走查器。
@@ -1181,14 +1094,6 @@ struct ConcurrencyAnalyzer<'a> {
     cell_tasks: std::collections::BTreeMap<String, std::collections::BTreeSet<(u32, u32)>>,
     /// 当前**任务体**的栈(最内层在最后)。
     tasks: Vec<TaskFrame>,
-    /// 任务帧编号的**发号器**(见 [`TaskFrame::id`]);`0` 保留给
-    /// 「不在任何任务体内」。
-    task_frame_seq: u64,
-    /// [SR-044] 已经展开过的组合(见 [`ExpandKey`])。
-    ///
-    /// ⚠ **每次分析一份**(`ConcurrencyAnalyzer::new()` 里新建)⇒ 不跨
-    ///   两次 `check_concurrency_contract` 串味。
-    expanded: HashSet<ExpandKey>,
 }
 
 impl<'a> ConcurrencyAnalyzer<'a> {
@@ -1201,8 +1106,6 @@ impl<'a> ConcurrencyAnalyzer<'a> {
             diags: Vec::new(),
             cell_tasks: std::collections::BTreeMap::new(),
             tasks: Vec::new(),
-            task_frame_seq: 0,
-            expanded: HashSet::new(),
         }
     }
 
@@ -1269,39 +1172,13 @@ impl<'a> ConcurrencyAnalyzer<'a> {
             }
             Expr::Import { path, names, .. } => {
                 // ⚠ 只有 `wlwl:std*` 的导入会带进宿主挂起点成员。
-                //
-                // [SR-047] **空名单不绑定任何名字** —— 与运行期同口径
-                // (`Evaluator::eval_import` 只绑 `names` 里那几条;空名单
-                // ⇒ 一条都不绑 ⇒ 被引用的名字在运行期是 `E0020` 未定义)。
-                //
-                // 规范依据:语言核心册 §9.2「`IMPORT(path, ["a", "b"])` 将模块
-                // `path` 的导出名 `a`、`b` 绑定到当前作用域」+ 附录 A.2 的
-                // `name_array = "[" [ NameItem { "," NameItem } ] "]"` ——
-                // **空数组就是空数组**,规范里**没有**「整模块导入」这条形态。
-                //
-                // ⚠ 此前这里把空名单读成「整模块导入」⇒ 静态层把**五个**
-                //   宿主挂起点成员全按「本地名 = 成员名」收下 ⇒ 静态层与运行期
-                //   对**同一个坏程序**给出不同的诊断（静态层报 E0014 形状的
-                //   并发契约诊断,运行期报 `E0020` 未定义名字)⇒ **误导修法**:
-                //   用户会去修并发,而不是修那个没绑定的名字。
-                //
-                // ⚠ **实测（SR-047 负向验证时的读数）**：这条分支**不只是**
-                //   「多认了五个名字」—— 它还会**覆盖**已有导入建立的
-                //   「本地名 → 成员名」映射（`std_imports` 是同一张表）⇒
-                //   一条**改名**导入（`["SLEEP_ASYNC": "TCP_RECV"]`）会被后面的
-                //   空名单导入改写成 `TCP_RECV → TCP_RECV` ⇒ 规则 ① 报出来的
-                //   成员名**变成另一个**。这条已修（契约用例
-                //   `tests/sr047_048_types_contract.rs` 的
-                //   `an_empty_name_list_import_does_not_rewrite_an_existing_binding`）。
-                //
-                // ⚠ **已收口（裁决）**：静态层对「**没导入**就调用宿主挂起点成员」的
-                //   坏程序**不再**报规则 ① —— 那条诊断原先来自
-                //   [`ConcurrencyAnalyzer::host_suspend_member`] 里的
-                //   `unwrap_or(name)` **兜底**（按**拼写**认成员,不看有没有
-                //   导入）⇒ 该兜底已按 §10.1 收紧为「**必须真的导入过**」
-                //   （见该函数的文档）⇒ 那个「误导修法」的报法**已消**:
-                //   这类程序由运行期报 `E0020`（未定义名字）——那才是它真正的错。
                 if path.starts_with("wlwl:std") {
+                    if names.is_empty() {
+                        // 整模块导入 ⇒ 名单里的成员全部按「本地名 = 成员名」收下。
+                        for m in HOST_SUSPEND_MEMBERS {
+                            self.std_imports.insert(m.to_string(), m.to_string());
+                        }
+                    }
                     for n in names {
                         self.std_imports
                             .insert(n.local_name().to_string(), n.name.clone());
@@ -1568,9 +1445,7 @@ impl<'a> ConcurrencyAnalyzer<'a> {
             return;
         };
         let id = (spawn_span.line_start, spawn_span.col_start);
-        self.task_frame_seq += 1;
         self.tasks.push(TaskFrame {
-            id: self.task_frame_seq,
             refs: std::collections::BTreeSet::new(),
             locals: HashSet::new(),
         });
@@ -1632,35 +1507,6 @@ impl<'a> ConcurrencyAnalyzer<'a> {
         if ctx.fn_stack.iter().any(|n| n == name) {
             return;
         }
-        // ── [SR-044] 记忆化:同一组合只展开**一次** ──
-        //
-        // 修的是**「算了几次」**,不是「算出什么」:键(见 [`ExpandKey`])把
-        // 决定这次展开结果的**全部**输入都钉住了 ⇒ 第二次遇到同一组合时,
-        // 跳过的那次**不可能**产生新的效果:
-        //
-        // * 规则 ① 的诊断:`finish()` 按 (行, 列, 成员名) **去重** ⇒ 重复
-        //   走查同一条调用点产出的是同一条诊断 ⇒ 去重后**逐字相同**;
-        // * 规则 ② 的记账:引用名落进**集合**(`refs` / `cell_tasks` 都是
-        //   `BTreeSet`)⇒ 重复记同一遍**不改变**结果;而「遮蔽」判定只依赖
-        //   `locals`,`locals` **只增不减** ⇒ 同一次展开里,第一次记下的
-        //   名字集合**包含**后面几次可能记的 ⇒ 跳过后面几次不改变结果;
-        // * 局部绑定的遮蔽:`bind_local` 往**所有**在栈上的帧写同一个名字
-        //   ⇒ 重复写**不改变**结果。
-        //
-        // ⚠ 键里**必须有** `task_frame`:同一个函数在**两个任务体**里展开
-        //   时,规则 ② 的记账落点**不同**(各自的任务帧)⇒ 少了这一维就会
-        //   让第二个任务**收不到**那个引用 ⇒ **漏报**规则 ②。
-        let key = ExpandKey {
-            name: name.to_string(),
-            depth: ctx.depth,
-            in_bubble: ctx.in_bubble,
-            fn_stack: ctx.fn_stack.clone(),
-            task_frame: self.current_task_frame(),
-        };
-        if !self.expanded.insert(key) {
-            // 已经展开过 ⇒ 这次**不再走查函数体**。
-            return;
-        }
         let mut stack = ctx.fn_stack.clone();
         stack.push(name.to_string());
         let inner = WalkCtx {
@@ -1668,14 +1514,7 @@ impl<'a> ConcurrencyAnalyzer<'a> {
             in_bubble: ctx.in_bubble,
             fn_stack: stack,
         };
-        // ── 计量点:函数体**被走查**的地方(不是调用点)──
-        note_named_fn_body_walk();
         self.walk_fun_body(fun, &inner);
-    }
-
-    /// 当前**最内层任务帧**的编号(不在任何任务体内 ⇒ `0`)。
-    fn current_task_frame(&self) -> u64 {
-        self.tasks.last().map(|f| f.id).unwrap_or(0)
     }
 
     /// 走一个 `FUN` 表达式的**体**(深度**就是**给定的那个 —— 调用方
@@ -1704,28 +1543,15 @@ impl<'a> ConcurrencyAnalyzer<'a> {
     /// 这个调用是不是**宿主挂起点成员**?返回它的**成员名**。
     ///
     /// ⚠ 用户自己绑定了同名 ⇒ 它是用户闭包,不是标准库成员 ⇒ 不是。
-    ///
-    /// [SR-047 / 裁决] **必须真的从 `wlwl:std*` 导入过**才认这个成员。
-    ///
-    /// 规范依据:语言核心册 **§10.1**「命名空间成员…的名字**必须**经 `IMPORT`
-    /// 导入」+ 附录 A.2(`name_array` 可空,但规范里**没有**「整模块导入」这条
-    /// 形态)⇒ 静态层与运行期同口径:**没导入过**的名字在运行期是 `E0020`
-    /// (未定义名字)⇒ 静态层**不得**再给它一条并发契约诊断 —— 那会把用户
-    /// 引去修并发,而它真正的错是「没导入」。
-    ///
-    /// ⚠ 此前这里是 `unwrap_or(name)` **兜底**:按**调用点的拼写**认成员,
-    ///   不看有没有导入过 ⇒ 对**本就非法**的程序给出一条误导性诊断
-    ///   (运行期报 `E0020`,静态层报并发契约诊断 ⇒ 两种修法摆在一起)。
-    ///
-    /// ⚠ **判据的口径没变**:成员**是不是**宿主挂起点成员,仍由
-    ///   [`HOST_SUSPEND_MEMBERS`] 判;本函数只多问一句「**它被导入过吗**」。
     fn host_suspend_member(&self, name: &str) -> Option<&'static str> {
         if self.user_bindings.contains(name) {
             return None;
         }
-        // ⚠ `std_imports` 只收 `wlwl:std*` 的导入(见 `collect_defs` 的
-        //   `Expr::Import` 分支)⇒ 「查得到」就等于「真的导入过」。
-        let member = self.std_imports.get(name).map(|s| s.as_str())?;
+        let member = self
+            .std_imports
+            .get(name)
+            .map(|s| s.as_str())
+            .unwrap_or(name);
         HOST_SUSPEND_MEMBERS.iter().copied().find(|m| *m == member)
     }
 

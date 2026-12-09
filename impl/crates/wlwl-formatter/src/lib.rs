@@ -21,21 +21,10 @@
 //! 9. `CLASS(name, parent, [...])` folds members one per line.
 //! 10. Empty collections render `ARRAY()` / `DICT()`, never `[]`.
 //!
-//! Rule 7 applies where the **enclosing syntax supplies the
-//! parentheses** — an `IF` / `WHILE` / `FOR` branch, a function body, a
-//! `MATCH` clause body. Everywhere else (a call argument, a `LET`
-//! value, an array item, an interpolation slot) the block must carry
-//! **its own** parentheses, or the output would not parse back:
-//! `((a; b); c)` is one statement, `(a; b; c)` is three. Such a block
-//! is written on one line as `(a; b)` — one line because a string
-//! literal may not contain a raw LF (§1.8: `E0002`), and because a
-//! folded block would need its own parentheses to stay a block.
-//!
 //! Known limitation (deviations P4-E2-001): the AST does not carry
 //! comments, so a canonical rebuild drops them. `wlwl fmt` therefore
 //! prints to stdout and never writes files in place.
 
-use wlwl_ast::source::{literal_to_source, quote_string};
 use wlwl_ast::{Expr, FunParam, Literal, Pattern, StrPart, TypeAnnotation, TypeExpr};
 
 /// Maximum line length (§16.3 rule 2).
@@ -83,111 +72,31 @@ fn is_synthetic_null_root(expr: &Expr) -> bool {
 
 // ── inline rendering ────────────────────────────────────────────────
 
-/// Where a node sits, which decides how a multi-statement block is
-/// written.
-///
-/// §16.3 rule 7 wants a multi-statement block written across lines,
-/// one statement per line. That is possible only where the
-/// **enclosing syntax supplies the parentheses**: an `IF` / `WHILE` /
-/// `FOR` branch, a function body, a `MATCH` clause body. Everywhere
-/// else the block must carry its own parentheses — `(a; b)` — because
-/// a block *statement* and a statement *sequence* are different
-/// programs: `((a; b); c)` is one statement, `(a; b; c)` is three.
-///
-/// Dropping those parentheses is not a cosmetic issue: the result
-/// does not parse back (`F(a;\nb)` is `E0011`), so the program would
-/// have **no** canonical form at all (appendix A.3).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Slot {
-    /// An expression (or statement) position: a multi-statement
-    /// block keeps its own parentheses and is written on one line,
-    /// `(a; b)`.
-    Bracketed,
-    /// A branch-body position: the enclosing syntax supplies the
-    /// parentheses, so the block is written across lines, one
-    /// statement per line. A block in this position has **no**
-    /// single-line form.
-    Implicit,
-    /// A subtree that must stay on one line — the expression inside
-    /// `${…}` (a string literal may not contain a raw LF, §1.8:
-    /// `E0002`). Every block in such a subtree keeps its parentheses.
-    OneLine,
-}
-
-impl Slot {
-    /// The slot of a child in an expression position (a call
-    /// argument, a `LET` value, an array item, a condition …).
-    fn expr(self) -> Slot {
-        match self {
-            Slot::OneLine => Slot::OneLine,
-            _ => Slot::Bracketed,
-        }
-    }
-
-    /// The slot of a child in a branch-body position (an `IF`
-    /// branch, a function body, a `MATCH` clause body).
-    fn branch(self) -> Slot {
-        match self {
-            Slot::OneLine => Slot::OneLine,
-            _ => Slot::Implicit,
-        }
-    }
-}
-
-/// Render `e` on a single line, keeping **every** multi-statement
-/// block in its parenthesized form `(a; b)`.
-///
-/// This is the form used inside a string literal: §1.8 forbids a raw
-/// LF there, so the canonical multi-line block form cannot be used.
-/// The parenthesized form parses back to the same block (appendix A.2
-/// `Primary = … | "(" Block ")"`), so the interpolation keeps its
-/// meaning — and, unlike the empty `${}` the old code produced, it
-/// keeps its side effects.
-///
-/// Total: with `Slot::OneLine` no subtree can fail to render, so
-/// there is no "no form" case to fall back from. A silent fallback
-/// (an empty string) would drop the expression — and break
-/// idempotency, since `"${}"` formats to `""` (SR-004).
-fn render_inline_one_line(e: &Expr) -> String {
-    render_inline_impl(e, Slot::OneLine).expect("one-line rendering is total")
-}
-
-fn render_inline_impl(e: &Expr, slot: Slot) -> Option<String> {
+/// Render `e` on a single line. Returns `None` when the subtree
+/// contains a multi-statement block, which has no inline form.
+fn render_inline(e: &Expr) -> Option<String> {
     Some(match e {
         Expr::Literal(lit, _) => render_literal(lit),
         Expr::Var(name, _) => name.clone(),
         Expr::Call { name, args, .. } => {
-            let parts = render_args_inline(args, slot.expr())?;
+            let parts = render_args_inline(args)?;
             format!("{}({})", name, parts.join(", "))
         }
         Expr::Block { exprs, .. } => {
             // Mirrors `parse_block`: a single-statement block parses
-            // back to the bare expression, so inline it.
+            // back to the bare expression, so inline it; longer blocks
+            // have no inline form.
             if exprs.len() == 1 {
-                return render_inline_impl(&exprs[0], slot);
+                return render_inline(&exprs[0]);
             }
-            match slot {
-                // A branch body: the enclosing syntax supplies the
-                // parentheses and §16.3 rule 7 wants the statements
-                // one per line ⇒ no single-line form.
-                Slot::Implicit => return None,
-                // Everywhere else the block must keep its own
-                // parentheses, or the output would not parse back.
-                _ => {
-                    let parts: Vec<String> = exprs
-                        .iter()
-                        .map(|s| render_inline_impl(s, slot.expr()))
-                        .collect::<Option<Vec<_>>>()?;
-                    return Some(format!("({})", parts.join("; ")));
-                }
-            }
+            return None;
         }
         Expr::Array { items, .. } => {
             if items.is_empty() {
                 // Rule 10: empty collections never render `[]`.
                 "ARRAY()".to_string()
             } else {
-                let parts = render_args_inline(items, slot.expr())?;
+                let parts = render_args_inline(items)?;
                 format!("[{}]", parts.join(", "))
             }
         }
@@ -198,11 +107,7 @@ fn render_inline_impl(e: &Expr, slot: Slot) -> Option<String> {
             } else {
                 let mut parts = Vec::new();
                 for (k, v) in entries {
-                    parts.push(format!(
-                        "{}: {}",
-                        render_inline_impl(k, slot.expr())?,
-                        render_inline_impl(v, slot.expr())?
-                    ));
+                    parts.push(format!("{}: {}", render_inline(k)?, render_inline(v)?));
                 }
                 format!("[{}]", parts.join(", "))
             }
@@ -215,7 +120,7 @@ fn render_inline_impl(e: &Expr, slot: Slot) -> Option<String> {
             ..
         } => {
             let ann = type_annotation.as_ref().map(type_ann_text);
-            let v = render_inline_impl(value, slot.expr())?;
+            let v = render_inline(value)?;
             let kw = if *mut_ { "LET MUT" } else { "LET" };
             match ann {
                 Some(a) => format!("{}({}: {}, {})", kw, name, a, v),
@@ -229,8 +134,8 @@ fn render_inline_impl(e: &Expr, slot: Slot) -> Option<String> {
             ..
         } => {
             let ann = type_annotation.as_ref().map(type_ann_text);
-            let p = render_pattern_inline(pattern);
-            let v = render_inline_impl(value, slot.expr())?;
+            let p = render_pattern_inline(pattern)?;
+            let v = render_inline(value)?;
             match ann {
                 Some(a) => format!("LET({}: {}, {})", p, a, v),
                 None => format!("LET({}, {})", p, v),
@@ -242,24 +147,15 @@ fn render_inline_impl(e: &Expr, slot: Slot) -> Option<String> {
             else_branch,
             ..
         } => {
-            let c = render_inline_impl(cond, slot.expr())?;
-            let t = render_inline_impl(then_branch, slot.branch())?;
+            let c = render_inline(cond)?;
+            let t = render_inline(then_branch)?;
             match else_branch {
-                Some(e) => format!(
-                    "IF({}, {}, {})",
-                    c,
-                    t,
-                    render_inline_impl(e, slot.branch())?
-                ),
+                Some(e) => format!("IF({}, {}, {})", c, t, render_inline(e)?),
                 None => format!("IF({}, {})", c, t),
             }
         }
         Expr::While { cond, body, .. } => {
-            format!(
-                "WHILE({}, {})",
-                render_inline_impl(cond, slot.expr())?,
-                render_inline_impl(body, slot.branch())?
-            )
+            format!("WHILE({}, {})", render_inline(cond)?, render_inline(body)?)
         }
         Expr::For {
             var, iter, body, ..
@@ -267,12 +163,12 @@ fn render_inline_impl(e: &Expr, slot: Slot) -> Option<String> {
             format!(
                 "FOR({}, {}, {})",
                 var,
-                render_inline_impl(iter, slot.expr())?,
-                render_inline_impl(body, slot.branch())?
+                render_inline(iter)?,
+                render_inline(body)?
             )
         }
         Expr::Return { value, .. } => match value {
-            Some(v) => format!("RETURN({})", render_inline_impl(v, slot.expr())?),
+            Some(v) => format!("RETURN({})", render_inline(v)?),
             None => "RETURN()".to_string(),
         },
         Expr::Break { .. } => "BREAK()".to_string(),
@@ -284,7 +180,7 @@ fn render_inline_impl(e: &Expr, slot: Slot) -> Option<String> {
             body,
             ..
         } => {
-            let ps = render_params_inline(params);
+            let ps = render_params_inline(params)?;
             let head = match name {
                 Some(n) => format!("FUN({}({})", n, ps),
                 None => format!("FUN(({})", ps),
@@ -293,25 +189,19 @@ fn render_inline_impl(e: &Expr, slot: Slot) -> Option<String> {
                 Some(rt) => format!("{}: {}", head, type_ann_text(rt)),
                 None => head,
             };
-            format!("{}, {})", head, render_inline_impl(body, slot.branch())?)
+            format!("{}, {})", head, render_inline(body)?)
         }
-        Expr::Ok { value, .. } => format!("OK({})", render_inline_impl(value, slot.expr())?),
-        Expr::Err { value, .. } => format!("ERR({})", render_inline_impl(value, slot.expr())?),
-        Expr::Panic { value, .. } => {
-            format!("PANIC({})", render_inline_impl(value, slot.expr())?)
-        }
-        Expr::Try { value, .. } => format!("TRY({})", render_inline_impl(value, slot.expr())?),
-        Expr::IsOk { value, .. } => {
-            format!("IS_OK({})", render_inline_impl(value, slot.expr())?)
-        }
-        Expr::IsErr { value, .. } => {
-            format!("IS_ERR({})", render_inline_impl(value, slot.expr())?)
-        }
+        Expr::Ok { value, .. } => format!("OK({})", render_inline(value)?),
+        Expr::Err { value, .. } => format!("ERR({})", render_inline(value)?),
+        Expr::Panic { value, .. } => format!("PANIC({})", render_inline(value)?),
+        Expr::Try { value, .. } => format!("TRY({})", render_inline(value)?),
+        Expr::IsOk { value, .. } => format!("IS_OK({})", render_inline(value)?),
+        Expr::IsErr { value, .. } => format!("IS_ERR({})", render_inline(value)?),
         Expr::OrDie { value, default, .. } => {
             format!(
                 "OR_DIE({}, {})",
-                render_inline_impl(value, slot.expr())?,
-                render_inline_impl(default, slot.expr())?
+                render_inline(value)?,
+                render_inline(default)?
             )
         }
         Expr::Match {
@@ -324,42 +214,33 @@ fn render_inline_impl(e: &Expr, slot: Slot) -> Option<String> {
             default_synthetic,
             ..
         } => {
-            let cs = render_clauses_inline(clauses, slot.expr())?;
-            let head = format!(
-                "MATCH({}, [{}]",
-                render_inline_impl(value, slot.expr())?,
-                cs
-            );
+            let cs = render_clauses_inline(clauses)?;
+            let head = format!("MATCH({}, [{}]", render_inline(value)?, cs);
             if *default_synthetic {
                 format!("{head})")
             } else {
-                format!("{head}, {})", render_inline_impl(default, slot.expr())?)
+                format!("{head}, {})", render_inline(default)?)
             }
         }
         Expr::Import { path, names, .. } => {
-            format!(
-                "IMPORT({}, [{}])",
-                quote_string(path),
-                render_names_inline(names)
-            )
+            format!("IMPORT({}, [{}])", quote(path), render_names_inline(names)?)
         }
-        Expr::Export { names, .. } => format!("EXPORT([{}])", render_names_inline(names)),
+        Expr::Export { names, .. } => {
+            format!("EXPORT([{}])", render_names_inline(names)?)
+        }
         // v0.10 Step 6: SEALED renders in the same prefix-call form the
         // parser accepts, so `wlwl fmt` output round-trips.
-        Expr::Sealed { names, .. } => format!("SEALED([{}])", render_names_inline(names)),
+        Expr::Sealed { names, .. } => {
+            format!("SEALED([{}])", render_names_inline(names)?)
+        }
     })
 }
 
-fn render_args_inline(args: &[Expr], slot: Slot) -> Option<Vec<String>> {
-    args.iter().map(|a| render_inline_impl(a, slot)).collect()
+fn render_args_inline(args: &[Expr]) -> Option<Vec<String>> {
+    args.iter().map(render_inline).collect()
 }
 
-/// The parameter list of a `FUN`, rendered on one line.
-///
-/// The default value of a parameter lives in an expression position,
-/// so it uses the one-line form: a default value is part of the
-/// parameter *head*, which is a single line by construction.
-fn render_params_inline(params: &[FunParam]) -> String {
+fn render_params_inline(params: &[FunParam]) -> Option<String> {
     let mut parts = Vec::new();
     for p in params {
         let mut s = String::new();
@@ -373,51 +254,48 @@ fn render_params_inline(params: &[FunParam]) -> String {
         }
         if let Some(d) = &p.default_expr {
             s.push_str(" = ");
-            s.push_str(&render_inline_one_line(d));
+            s.push_str(&render_inline(d)?);
         }
         parts.push(s);
     }
-    parts.join(", ")
+    Some(parts.join(", "))
 }
 
-fn render_clauses_inline(clauses: &[wlwl_ast::MatchClause], slot: Slot) -> Option<String> {
+fn render_clauses_inline(clauses: &[wlwl_ast::MatchClause]) -> Option<String> {
     let mut parts = Vec::new();
     for c in clauses {
         parts.push(format!(
             "[{}, {}]",
-            render_pattern_inline(&c.pattern),
-            render_inline_impl(&c.body, slot)?
+            render_pattern_inline(&c.pattern)?,
+            render_inline(&c.body)?
         ));
     }
     Some(parts.join(", "))
 }
 
-fn render_names_inline(names: &[wlwl_ast::ImportName]) -> String {
+fn render_names_inline(names: &[wlwl_ast::ImportName]) -> Option<String> {
     let mut parts = Vec::new();
     for n in names {
         match &n.alias {
-            Some(a) => parts.push(format!("{}: {}", quote_string(&n.name), quote_string(a))),
-            None => parts.push(quote_string(&n.name)),
+            Some(a) => parts.push(format!("{}: {}", quote(&n.name), quote(a))),
+            None => parts.push(quote(&n.name)),
         }
     }
-    parts.join(", ")
+    Some(parts.join(", "))
 }
 
-/// Render a pattern. Total: a pattern's dict key is always a literal
-/// (the parser turns a literal-like pattern into the key expression),
-/// so no pattern contains a multi-statement block.
-fn render_pattern_inline(p: &Pattern) -> String {
-    match p {
+fn render_pattern_inline(p: &Pattern) -> Option<String> {
+    Some(match p {
         Pattern::Ident(name, _) => name.clone(),
         Pattern::Wildcard(_) => "_".to_string(),
         Pattern::Literal(lit, _) => render_literal(lit),
         Pattern::Array(items, rest, _) => {
             let mut parts: Vec<String> = Vec::new();
             for i in items {
-                parts.push(render_pattern_inline(i));
+                parts.push(render_pattern_inline(i)?);
             }
             if let Some(r) = rest {
-                parts.push(format!("*{}", render_pattern_inline(r)));
+                parts.push(format!("*{}", render_pattern_inline(r)?));
             }
             format!("[{}]", parts.join(", "))
         }
@@ -426,30 +304,32 @@ fn render_pattern_inline(p: &Pattern) -> String {
             for (k, v) in entries {
                 parts.push(format!(
                     "{}: {}",
-                    render_inline_one_line(k),
-                    render_pattern_inline(v)
+                    render_inline(k)?,
+                    render_pattern_inline(v)?
                 ));
             }
             format!("[{}]", parts.join(", "))
         }
         Pattern::Constructor { name, inner, .. } => {
-            format!("{}({})", name, render_pattern_inline(inner))
+            format!("{}({})", name, render_pattern_inline(inner)?)
         }
-    }
+    })
 }
 
 // ── literal / type rendering ────────────────────────────────────────
 
 fn render_literal(lit: &Literal) -> String {
     match lit {
+        Literal::Integer(n) => n.to_string(),
+        Literal::Float(f) => render_float(*f),
+        Literal::String(s) => quote(s),
+        Literal::Boolean(true) => "TRUE".to_string(),
+        Literal::Boolean(false) => "FALSE".to_string(),
+        Literal::Null => "NULL".to_string(),
         // v0.6 §1.8: interpolated string. Text segments are emitted
         // verbatim (the outer quotes wrap the whole string); only
         // `escape` semantics are needed (handled by `escape_str_text`
         // which writes the right backslash sequences).
-        //
-        // ⚠ **插值字符串的源码形态由本模块自己渲染**：`${…}` 里是完整
-        // 表达式，要把它渲染成源码需要一整套表达式打印器 ⇒
-        // `wlwl_ast::source` 给不出（那里返回 `None`）。
         Literal::Interpolated(parts) => {
             let mut out = String::with_capacity(parts.len() * 8);
             out.push('"');
@@ -458,19 +338,7 @@ fn render_literal(lit: &Literal) -> String {
                     StrPart::Text(s) => out.push_str(&escape_str_text(s)),
                     StrPart::Expr(e) => {
                         out.push_str("${");
-                        // [SR-004] The expression must never be dropped.
-                        // A multi-statement block has no canonical
-                        // single-line form, but a string literal may
-                        // not contain a raw LF (§1.8: `E0002`), so the
-                        // slot uses the parenthesized one-line form
-                        // `(a; b)` — which parses back to the same
-                        // block and keeps the side effects. The old
-                        // `unwrap_or_default()` wrote an **empty**
-                        // `${}`: the expression was silently lost and
-                        // `"${}"` formatted to `""`, so the formatter
-                        // was not idempotent and the program had no
-                        // canonical form.
-                        out.push_str(&render_inline_one_line(e));
+                        out.push_str(&render_inline(e).unwrap_or_default());
                         out.push('}');
                     }
                 }
@@ -478,14 +346,6 @@ fn render_literal(lit: &Literal) -> String {
             out.push('"');
             out
         }
-        // [SR-028 / SR-023] 其余字面量的源码形态**只有一份**
-        // （`wlwl_ast::source`）—— `wlwl-ast` 是叶子 crate，格式化器依赖
-        // 它（反过来会成环）⇒ 两侧共用一份实现。
-        //
-        // ⚠ 唯一的 `None` 是 `NaN`：**词法层产不出 `NaN`** ⇒ 走到
-        // `expect` 就说明内部不变量被破坏（程序化构造的 AST 才会到得了）。
-        other => literal_to_source(other)
-            .expect("a NaN float has no source form; the lexer never produces one"),
     }
 }
 
@@ -509,6 +369,41 @@ fn escape_str_text(s: &str) -> String {
             other => out.push(other),
         }
     }
+    out
+}
+
+/// Floats must re-parse as floats: `1.0` must never render as `1`
+/// (the lexer would read it back as an INTEGER). Rust's `{}` already
+/// round-trips the significand; we only need to guarantee a `.` or
+/// exponent is present.
+fn render_float(f: f64) -> String {
+    let s = format!("{}", f);
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        s
+    } else {
+        format!("{}.0", s)
+    }
+}
+
+/// Escape a string for a `"`-bounded literal (§16.3 rule 5). The
+/// escape set matches the lexer exactly (`\n \t \r \\ \" \0`,
+/// see `wlwl-lexer::read_string`), so quoting is an exact inverse
+/// of lexing and non-ASCII passes through unescaped.
+fn quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\0"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
     out
 }
 
@@ -555,15 +450,7 @@ fn type_expr_text(t: &TypeExpr) -> String {
 
 /// Render `e` starting at column `indent` (in spaces). May span
 /// multiple lines; never ends with a newline.
-///
-/// The node sits in an expression position, so a multi-statement
-/// block keeps its own parentheses (`(a; b)`).
 pub fn render(e: &Expr, indent: usize) -> String {
-    render_in(e, indent, Slot::Bracketed)
-}
-
-/// Render `e` in the given slot (see [`Slot`]).
-fn render_in(e: &Expr, indent: usize, slot: Slot) -> String {
     // Rule 9 routes around the inline attempt: CLASS members always
     // fold one per line, however short the class.
     if let Expr::Call { name, args, .. } = e {
@@ -573,28 +460,17 @@ fn render_in(e: &Expr, indent: usize, slot: Slot) -> String {
             }
         }
     }
-    // Try the inline form first; fold when it does not exist (a multi-
-    // statement block in a branch position) or would overflow the line
-    // budget.
-    if let Some(inline) = render_inline_impl(e, slot) {
+    // Try the inline form first; fold when it does not exist (multi-
+    // statement block inside) or would overflow the line budget.
+    if let Some(inline) = render_inline(e) {
         if indent + inline.len() <= MAX_LINE {
             return inline;
         }
     }
     match e {
-        Expr::Block { exprs, .. } => match slot {
-            // A branch body: the enclosing syntax supplies the
-            // parentheses, so the statements go one per line.
-            Slot::Implicit => render_block_body(exprs, indent),
-            // Everywhere else the block must keep its own parentheses.
-            // The one-line form is the only one that parses back, so
-            // it is emitted even if it overflows the line budget
-            // (rule 2's folding contract does not cover block nodes).
-            _ => render_inline_one_line(e),
-        },
+        Expr::Block { exprs, .. } => render_block_body(exprs, indent),
         Expr::Call { name, args, .. } => {
-            let slots: Vec<(&Expr, Slot)> = args.iter().map(|a| (a, Slot::Bracketed)).collect();
-            render_folded_slots(name, &slots, indent)
+            render_folded(name, &args.iter().collect::<Vec<_>>(), indent)
         }
         Expr::If {
             cond,
@@ -602,36 +478,20 @@ fn render_in(e: &Expr, indent: usize, slot: Slot) -> String {
             else_branch,
             ..
         } => {
-            let mut slots: Vec<(&Expr, Slot)> = vec![
-                (cond.as_ref(), Slot::Bracketed),
-                (then_branch.as_ref(), Slot::Implicit),
-            ];
+            let mut args = vec![cond.as_ref(), then_branch.as_ref()];
             if let Some(e) = else_branch {
-                slots.push((e.as_ref(), Slot::Implicit));
+                args.push(e);
             }
-            render_folded_slots("IF", &slots, indent)
+            render_folded("IF", &args, indent)
         }
-        Expr::While { cond, body, .. } => render_folded_slots(
-            "WHILE",
-            &[
-                (cond.as_ref(), Slot::Bracketed),
-                (body.as_ref(), Slot::Implicit),
-            ],
-            indent,
-        ),
+        Expr::While { cond, body, .. } => {
+            render_folded("WHILE", &[cond.as_ref(), body.as_ref()], indent)
+        }
         Expr::For {
             var, iter, body, ..
         } => {
             let head = Expr::Var(var.clone(), wlwl_ast::Span::dummy());
-            render_folded_slots(
-                "FOR",
-                &[
-                    (&head, Slot::Bracketed),
-                    (iter.as_ref(), Slot::Bracketed),
-                    (body.as_ref(), Slot::Implicit),
-                ],
-                indent,
-            )
+            render_folded("FOR", &[&head, iter.as_ref(), body.as_ref()], indent)
         }
         Expr::Fun {
             name,
@@ -659,7 +519,7 @@ fn render_in(e: &Expr, indent: usize, slot: Slot) -> String {
                 Some(a) => format!("{}({}: {}", kw, name, type_ann_text(a)),
                 None => format!("{}({}", kw, name),
             };
-            render_folded_head(&head, &[(value.as_ref(), Slot::Bracketed)], indent)
+            render_folded_head(&head, &[value.as_ref()], indent)
         }
         Expr::LetPattern {
             pattern,
@@ -670,50 +530,32 @@ fn render_in(e: &Expr, indent: usize, slot: Slot) -> String {
             let head = match type_annotation {
                 Some(a) => format!(
                     "LET({}: {}",
-                    render_pattern_inline(pattern),
+                    render_pattern_inline(pattern).unwrap_or_default(),
                     type_ann_text(a)
                 ),
-                None => format!("LET({}", render_pattern_inline(pattern)),
+                None => format!("LET({}", render_pattern_inline(pattern).unwrap_or_default()),
             };
-            render_folded_head(&head, &[(value.as_ref(), Slot::Bracketed)], indent)
+            render_folded_head(&head, &[value.as_ref()], indent)
         }
         Expr::Return { value, .. } => match value {
-            Some(v) => render_folded_slots("RETURN", &[(v.as_ref(), Slot::Bracketed)], indent),
+            Some(v) => render_folded("RETURN", &[v.as_ref()], indent),
             None => "RETURN()".to_string(),
         },
-        Expr::OrDie { value, default, .. } => render_folded_slots(
-            "OR_DIE",
-            &[
-                (value.as_ref(), Slot::Bracketed),
-                (default.as_ref(), Slot::Bracketed),
-            ],
-            indent,
-        ),
-        Expr::Ok { value, .. } => {
-            render_folded_slots("OK", &[(value.as_ref(), Slot::Bracketed)], indent)
+        Expr::OrDie { value, default, .. } => {
+            render_folded("OR_DIE", &[value.as_ref(), default.as_ref()], indent)
         }
-        Expr::Err { value, .. } => {
-            render_folded_slots("ERR", &[(value.as_ref(), Slot::Bracketed)], indent)
-        }
-        Expr::Panic { value, .. } => {
-            render_folded_slots("PANIC", &[(value.as_ref(), Slot::Bracketed)], indent)
-        }
-        Expr::Try { value, .. } => {
-            render_folded_slots("TRY", &[(value.as_ref(), Slot::Bracketed)], indent)
-        }
-        Expr::IsOk { value, .. } => {
-            render_folded_slots("IS_OK", &[(value.as_ref(), Slot::Bracketed)], indent)
-        }
-        Expr::IsErr { value, .. } => {
-            render_folded_slots("IS_ERR", &[(value.as_ref(), Slot::Bracketed)], indent)
-        }
+        Expr::Ok { value, .. } => render_folded("OK", &[value.as_ref()], indent),
+        Expr::Err { value, .. } => render_folded("ERR", &[value.as_ref()], indent),
+        Expr::Panic { value, .. } => render_folded("PANIC", &[value.as_ref()], indent),
+        Expr::Try { value, .. } => render_folded("TRY", &[value.as_ref()], indent),
+        Expr::IsOk { value, .. } => render_folded("IS_OK", &[value.as_ref()], indent),
+        Expr::IsErr { value, .. } => render_folded("IS_ERR", &[value.as_ref()], indent),
         _ => {
             // No multiline form for this node (e.g. a very long literal
-            // or an array holding a multi-statement block). Emit the
-            // one-line text even if it overflows — rule 2's folding
-            // contract only covers call-shaped nodes, and splitting
-            // them would break re-parsing.
-            render_inline_one_line(e)
+            // or LET). Emit the inline text even if it overflows —
+            // rule 2's folding contract only covers call-shaped nodes,
+            // and splitting them would break re-parsing.
+            render_inline(e).unwrap_or_default()
         }
     }
 }
@@ -727,10 +569,7 @@ fn render_block_body(exprs: &[Expr], indent: usize) -> String {
     let pad = " ".repeat(indent);
     let mut out = String::new();
     for (i, e) in exprs.iter().enumerate() {
-        // A statement is an expression position: a block statement
-        // must keep its own parentheses, or `((a; b); c)` would come
-        // back as three statements.
-        out.push_str(&render_in(e, indent, Slot::Bracketed));
+        out.push_str(&render(e, indent));
         if i + 1 < exprs.len() {
             out.push_str(";\n");
             out.push_str(&pad);
@@ -742,12 +581,12 @@ fn render_block_body(exprs: &[Expr], indent: usize) -> String {
 /// Fold a call-shaped node: one argument per line at `indent + 8`
 /// (§16.3 rule 2), no trailing comma (rule 4), 1 space after `,`
 /// is provided by the newline (rule 6).
-fn render_folded_slots(name: &str, args: &[(&Expr, Slot)], indent: usize) -> String {
+fn render_folded(name: &str, args: &[&Expr], indent: usize) -> String {
     let inner = indent + FOLD_INDENT;
     let mut out = format!("{}(\n", name);
-    for (i, (a, slot)) in args.iter().enumerate() {
+    for (i, a) in args.iter().enumerate() {
         out.push_str(&" ".repeat(inner));
-        out.push_str(&render_in(a, inner, *slot));
+        out.push_str(&render(a, inner));
         if i + 1 < args.len() {
             out.push_str(",\n");
         }
@@ -758,15 +597,15 @@ fn render_folded_slots(name: &str, args: &[(&Expr, Slot)], indent: usize) -> Str
     out
 }
 
-/// Like `render_folded_slots`, but the opening line is pre-built
-/// without its trailing comma (used when the head carries non-`Expr`
+/// Like `render_folded`, but the opening line is pre-built without
+/// its trailing comma (used when the head carries non-`Expr`
 /// payload, e.g. `LET(x: T`); the comma is added here.
-fn render_folded_head(head: &str, args: &[(&Expr, Slot)], indent: usize) -> String {
+fn render_folded_head(head: &str, args: &[&Expr], indent: usize) -> String {
     let inner = indent + FOLD_INDENT;
     let mut out = format!("{},\n", head);
-    for (i, (a, slot)) in args.iter().enumerate() {
+    for (i, a) in args.iter().enumerate() {
         out.push_str(&" ".repeat(inner));
-        out.push_str(&render_in(a, inner, *slot));
+        out.push_str(&render(a, inner));
         if i + 1 < args.len() {
             out.push_str(",\n");
         }
@@ -794,15 +633,12 @@ fn render_fun(
     };
 
     // Inline attempt.
-    let ps = render_params_inline(params);
+    let ps = render_params_inline(params).unwrap_or_default();
     let head_inline = match return_type {
         Some(rt) => format!("{}{}): {}", head, ps, type_ann_text(rt)),
         None => format!("{}{})", head, ps),
     };
-    // The body is a branch body: the `FUN` syntax supplies the
-    // parentheses, so a multi-statement body is written across lines
-    // and has no single-line form.
-    if let Some(b) = render_inline_impl(body, Slot::Implicit) {
+    if let Some(b) = render_inline(body) {
         let inline = format!("{}, {})", head_inline, b);
         if indent + inline.len() <= MAX_LINE {
             return inline;
@@ -813,7 +649,7 @@ fn render_fun(
     // body on the next.
     let mut out = format!("{},\n", head_inline);
     out.push_str(&" ".repeat(inner));
-    out.push_str(&render_in(body, inner, Slot::Implicit));
+    out.push_str(&render(body, inner));
     out.push('\n');
     out.push_str(&" ".repeat(indent));
     out.push(')');
@@ -838,7 +674,7 @@ fn render_match(
     let inner = indent + FOLD_INDENT;
     let mut out = "MATCH(\n".to_string();
     out.push_str(&" ".repeat(inner));
-    out.push_str(&render_in(value, inner, Slot::Bracketed));
+    out.push_str(&render(value, inner));
     out.push_str(",\n");
     out.push_str(&" ".repeat(inner));
     out.push_str("[\n");
@@ -846,13 +682,10 @@ fn render_match(
     for (i, c) in clauses.iter().enumerate() {
         out.push_str(&" ".repeat(clause_indent));
         out.push('[');
-        out.push_str(&render_pattern_inline(&c.pattern));
+        out.push_str(&render_pattern_inline(&c.pattern).unwrap_or_default());
         out.push_str(",\n");
         out.push_str(&" ".repeat(clause_indent + INDENT));
-        // The clause body is an expression position (the parser reads
-        // it with `parse_expr`), so a multi-statement block keeps its
-        // own parentheses.
-        out.push_str(&render_in(&c.body, clause_indent + INDENT, Slot::Bracketed));
+        out.push_str(&render(&c.body, clause_indent + INDENT));
         out.push('\n');
         out.push_str(&" ".repeat(clause_indent));
         out.push(']');
@@ -866,7 +699,7 @@ fn render_match(
     if !*default_synthetic {
         out.push_str(",\n");
         out.push_str(&" ".repeat(inner));
-        out.push_str(&render_in(default, inner, Slot::Bracketed));
+        out.push_str(&render(default, inner));
     }
     out.push('\n');
     out.push_str(&" ".repeat(indent));
@@ -885,13 +718,13 @@ fn render_class(name: &str, args: &[Expr], indent: usize) -> Option<String> {
         Expr::Array { items, .. } if !items.is_empty() => items,
         _ => return None,
     };
-    let head = render_inline_one_line(&args[0]);
-    let parent = render_inline_one_line(&args[1]);
+    let head = render_inline(&args[0])?;
+    let parent = render_inline(&args[1])?;
     let member_indent = indent + INDENT;
     let mut out = format!("{}({}, {}, [\n", name, head, parent);
     for (i, m) in members.iter().enumerate() {
         out.push_str(&" ".repeat(member_indent));
-        out.push_str(&render_in(m, member_indent, Slot::Bracketed));
+        out.push_str(&render(m, member_indent));
         if i + 1 < members.len() {
             out.push_str(",\n");
         }

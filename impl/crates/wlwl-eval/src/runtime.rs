@@ -654,37 +654,7 @@ impl Scheduler {
 
     /// [v0.7 Phase C2] Push a fully-constructed `Task` into the
     /// scheduler's task table.
-    ///
-    /// [SR-040] **已取消的作用域里 `SPAWN` 出来的新任务继承取消。**
-    ///
-    /// ⚠ 依据:并发册 §17.1「子任务寿命不超过词法 `SCOPE`」+ §17.3 的
-    ///   「取消自顶向下传播」—— 作用域被取消之后,它里面**新**生的子任务
-    ///   必须也是「已取消」的,否则取消可以被「先取消、再 spawn」躲开。
-    ///
-    /// ⚠ **为什么落在这里(而不是 `Scope::register_task` 的调用点)**:
-    ///   `SPAWN` 的求值侧(`lib.rs` 的 `builtin_spawn`)把新任务登记到当前
-    ///   作用域(`Scope::register_task`),那个函数**返回**「登记时作用域是否
-    ///   已被取消」(`was_cancelled`)—— 但返回值被丢弃了 ⇒ 取消**没**继承。
-    ///   `lib.rs` 那一侧由并行改动独占 ⇒ 这里在**同一个作用域状态**上把
-    ///   这件事补上:登记用的作用域就是 `current_scope`,两条路径读的是同一
-    ///   个 `Scope::cancelled` 标志 ⇒ 读数一致。
-    ///
-    /// ⚠ 只置**取消标志**(`cancel_requested`),不直接置终态:新任务还没开跑,
-    ///   它的第一个检查点就是 `run_one_task` 的入口 ⇒ 那里会把它转成
-    ///   `Cancelled` 并唤醒依赖者(与 `request_task_cancel` 的口径一致)。
     pub fn push_task(&mut self, task: TaskEntry) {
-        let mut task = task;
-        // ⚠ 读的是**登记用的那个**作用域(`current_scope`):`SPAWN` 的登记与
-        //   `parent_scope` 取的是同一个作用域(`lib.rs`:
-        //   `current_scope.unwrap_or(ScopeId(0))`)。
-        let scope_cancelled = self
-            .current_scope
-            .and_then(|sid| self.scopes.get(sid.0))
-            .map(|s| s.cancelled)
-            .unwrap_or(false);
-        if scope_cancelled {
-            task.cancel_requested = true;
-        }
         self.tasks.push(task);
     }
 
@@ -777,98 +747,6 @@ impl Scheduler {
                 Some(TaskState::Cancelled)
             )
         });
-    }
-
-    /// [SR-014 修复 / 并发册 §17.8 + 附录 H.4.3] **扫描待取消标记**。
-    ///
-    /// §17.8 逐字：「取消扫描 | 每轮调度前扫描待取消标记,把对应任务置为已取消
-    /// 并清空其等待登记」。
-    ///
-    /// H.4.3 逐字：「…**或调度器的取消扫描扫到 τ 的待取消标记(§17.8)** ⇒
-    /// 结论 `C' = C[ τ.state := cancelled ]`；若 τ 停泊在通道 `ch` 上,清空它的
-    /// 等待登记；若 τ 挂在宿主等待上,清空它的宿主等待登记」。
-    ///
-    /// ## 覆盖范围（**只**这两类停泊 —— H.4.3 写明的清理范围）
-    ///
-    /// * **通道停泊**：`Suspended { ReceivingOn | SendingOn }`
-    ///   ⇒ 清掉该通道的等待方名单（send / recv 两侧）⇒ 置 `Cancelled`；
-    /// * **宿主等待**（§17.0「原生成员等待 socket / 定时器」）：
-    ///   `Suspended { SocketReady | AsyncReady | SleepUntil }`
-    ///   ⇒ 清掉宿主等待登记 ⇒ 置 `Cancelled`。
-    ///
-    /// ## **不**碰的形态
-    ///
-    /// * `AwaitingChild`（等子任务）—— X-02a / X-02b 钉着「**恢复后**读到
-    ///   `TASK_IS_CANCELLED()` = 1」⇒ 那次取消**必须**由它**自己**恢复后的
-    ///   检查点观察 ⇒ 扫描**不得**提前把它打成终态（提前 ⇒ 父任务读到的是
-    ///   `ERR(Cancelled)` 而不是「子任务自己观察到取消」）。
-    /// * `Explicit`（`YIELD()`）/ `CancellationCheck` —— 纯让步，**没有**等待
-    ///   登记可清。
-    /// * `Pending` / `Running` —— 走**检查点**路径（`run_one_task` 的入口）
-    ///   ⇒ 那里已经把 `cancel_requested` 变成终态了。
-    ///
-    /// ## SHIELD 推迟的目标**天然**不受影响
-    ///
-    /// `ShieldPolicy::Deferrable` 那条分支只写 `shield_pending_cancel` /
-    /// `shield_pending_reason`，**从不**置 `cancel_requested`
-    /// ⇒ 扫描看不见它（`request_task_cancel_with_reason_policy` 的实现）。
-    ///
-    /// ## 返回值
-    ///
-    /// 本轮**被置为 `Cancelled`** 的任务 id 列表（供调用方判断「有没有进展」）。
-    pub fn scan_pending_cancellations(&mut self) -> Vec<crate::runtime::TaskId> {
-        // 候选 = 「已置取消标志 + 未终态 + 正停泊」。
-        let candidates: Vec<TaskId> = self
-            .tasks
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| {
-                t.cancel_requested
-                    && !matches!(t.state, TaskState::Done(_) | TaskState::Cancelled)
-                    && matches!(t.state, TaskState::Suspended { .. })
-            })
-            .map(|(i, _)| TaskId(i))
-            .collect();
-        let mut cancelled: Vec<TaskId> = Vec::new();
-        for id in candidates {
-            // ⚠ **只处理「通道停泊」与「宿主等待」两类**（H.4.3 的清理范围）。
-            //   `AwaitingChild` / `Explicit` / `CancellationCheck` **不动**
-            //   （见本函数的文档：X-02a / X-02b 钉着「恢复后自己观察取消」）。
-            let ch_wait = match self.tasks.get(id.0).map(|t| &t.state) {
-                Some(TaskState::Suspended {
-                    reason: YieldReason::ReceivingOn(ch),
-                    ..
-                }) => Some((*ch, Direction::Recv)),
-                Some(TaskState::Suspended {
-                    reason: YieldReason::SendingOn(ch),
-                    ..
-                }) => Some((*ch, Direction::Send)),
-                Some(TaskState::Suspended {
-                    reason:
-                        YieldReason::SocketReady(_)
-                        | YieldReason::AsyncReady(_)
-                        | YieldReason::SleepUntil(_),
-                    ..
-                }) => None,
-                _ => continue,
-            };
-            // ① 通道停泊 ⇒ **先清通道等待登记**（H.4.3）：
-            //    `K[ch].sendWait := K[ch].sendWait \ [τ]`（recv 侧同理）。
-            if let Some((ch, dir)) = ch_wait {
-                if let Some(c) = self.channels.get_mut(ch.0) {
-                    c.remove_waiter(id, dir);
-                }
-            }
-            // ② 宿主等待（socket / async / 定时器）⇒ 由 `cancel_suspended_task`
-            //    自己清那三张登记；③ 置终态 + 出队 + `wake_dependents`。
-            if self.cancel_suspended_task(id) {
-                cancelled.push(id);
-            }
-        }
-        // ⚠ `dispatch_cancellations` 的语义（把已 `Cancelled` 的任务从运行队列
-        //   里摘掉）**保留**：扫描顺手做掉 ⇒ 调用方不必再单独调一次。
-        self.dispatch_cancellations();
-        cancelled
     }
 
     /// [B5b phase] Re-enqueue tasks that were suspended on
@@ -1079,24 +957,10 @@ impl Scheduler {
                 if self.cancel_suspended_task(h.id) {
                     forced += 1;
                 }
-            } else {
-                if let Some(t) = self.tasks.get_mut(h.id.0) {
-                    t.cancel_requested = true;
-                    t.state = TaskState::Cancelled;
-                    forced += 1;
-                }
-                // [SR-041] **非停泊分支也要唤醒依赖者**(`AWAIT` 等待者)。
-                //
-                // ⚠ 停泊那一支走 `cancel_suspended_task`,它内部会
-                //   `wake_dependents`;这一支自己把状态置成了终态
-                //   (`Cancelled`)⇒ 等待它的人(`Suspended { AwaitingChild }`)
-                //   必须由这里唤醒 —— 否则 `AWAIT` 永远等不到结果。
-                //
-                // ⚠ **当前不可达**:作用域退出的排干是**两轮**的(第一轮
-                //   `scan_pending_cancellations` 已经把停泊的转成终态)⇒
-                //   走到这里的任务已经不是停泊态。本行是**防御性**的:
-                //   将来若排干顺序变了(只剩一轮),这一支就是唯一的唤醒点。
-                self.wake_dependents(h.id);
+            } else if let Some(t) = self.tasks.get_mut(h.id.0) {
+                t.cancel_requested = true;
+                t.state = TaskState::Cancelled;
+                forced += 1;
             }
         }
         forced
@@ -1928,35 +1792,23 @@ impl Scheduler {
     ///   this is the F5+ completion step).
     /// - scope-exit force-cancel (D-D leak detector).
     pub fn cancel_suspended_task(&mut self, task_id: TaskId) -> bool {
-        // [v0.12.0 / H.4.3] 先取出**宿主等待登记**(socket id / 睡眠时刻)与
-        // **通道等待登记**(通道 id + 方向),再改状态 —— `self.tasks` 与
-        // `self.socket_waiters` / `self.channels` 不能同时可变借用。
-        //
-        // [SR-039] 通道停泊**也**是 H.4.3 写明的清理范围(「若 τ 停泊在通道
-        // `ch` 上,清空它的等待登记」)⇒ 与 socket / async / 定时器**同款**。
-        let (socket_wait, timer_wait, async_wait, channel_wait) = match self.tasks.get(task_id.0) {
+        // [v0.12.0 / H.4.3] 先取出**宿主等待登记**（socket id / 睡眠时刻），
+        // 再改状态 —— `self.tasks` 与 `self.socket_waiters` 不能同时可变借用。
+        let (socket_wait, timer_wait, async_wait) = match self.tasks.get(task_id.0) {
             Some(t) => match &t.state {
                 TaskState::Suspended {
                     reason: YieldReason::SocketReady(sid),
                     ..
-                } => (Some(*sid), None, None, None),
+                } => (Some(*sid), None, None),
                 TaskState::Suspended {
                     reason: YieldReason::SleepUntil(at),
                     ..
-                } => (None, Some(*at), None, None),
+                } => (None, Some(*at), None),
                 TaskState::Suspended {
                     reason: YieldReason::AsyncReady(op_id),
                     ..
-                } => (None, None, Some(*op_id), None),
-                TaskState::Suspended {
-                    reason: YieldReason::ReceivingOn(ch),
-                    ..
-                } => (None, None, None, Some((*ch, Direction::Recv))),
-                TaskState::Suspended {
-                    reason: YieldReason::SendingOn(ch),
-                    ..
-                } => (None, None, None, Some((*ch, Direction::Send))),
-                TaskState::Suspended { .. } => (None, None, None, None),
+                } => (None, None, Some(*op_id)),
+                TaskState::Suspended { .. } => (None, None, None),
                 _ => return false,
             },
             None => return false,
@@ -1976,26 +1828,6 @@ impl Scheduler {
         if let Some(op_id) = async_wait {
             self.remove_async_waiter(op_id, task_id);
         }
-        // [SR-039] 通道停泊 ⇒ **清空它的等待登记**（H.4.3 逐字：「若 τ 停泊在
-        //   通道 `ch` 上,清空它的等待登记」）。
-        //
-        // ⚠ 不清的两个坏形态：
-        //   ① **可与已取消的任务配对** —— 通道的等待方名单里还留着这个已经
-        //      `Cancelled` 的任务 ⇒ 对端来配对时会把值交给一个**死任务**
-        //      （幽灵交接）⇒ 那个值**无人接收**。
-        //   ② **同步通道的 buf 残留值** —— 停泊的**发送方**把要发的值存在
-        //      通道的 `sender_waiter_values` 里（同步通道容量为 0 ⇒ 值没有
-        //      别处可放）⇒ 发送方被取消而登记不清 ⇒ 那个值**留在通道里**,
-        //      后来者会收到一个「本不该存在」的值。
-        //
-        // ⚠ `remove_waiter` 收**方向**:收侧摘 `receiver_waiters`,
-        //   发侧摘 `sender_waiters` **并同步摘** `sender_waiter_values`
-        //   （两者是平行数组,见 `channel.rs`）。
-        if let Some((ch, dir)) = channel_wait {
-            if let Some(c) = self.channels.get_mut(ch.0) {
-                c.remove_waiter(task_id, dir);
-            }
-        }
         if let Some(t) = self.tasks.get_mut(task_id.0) {
             t.state = TaskState::Cancelled;
             // 截止时间一并清掉:被取消的任务不该再被「到点」逻辑碰到。
@@ -2009,85 +1841,6 @@ impl Scheduler {
         self.wake_dependents(task_id);
         // [W-30 / F-3] 挂起点 = 终态（取消）⇒ 推进只读快照。
         self.publish_inspect_snapshot();
-        true
-    }
-
-    // ── [SR-015 / ③] 就绪泵的**出口**（作用域排空）──────────────────────
-    //
-    // 「就绪泵」（socket / async 的就绪等待）在**没有**就绪事件时**必须**继续
-    // 等 —— 那是「等 I/O 就绪」的语义（服务端的 accept 循环就在等下一个连接），
-    // **不是**死锁。
-    //
-    // ⚠ 但**作用域退出**时那条等待是**收尾**的一部分：子任务「寿命**不超过**
-    //   词法 `SCOPE`」（§17.1）⇒ 排空**必须有出口** ⇒ 否则一个「**无截止时间**」
-    //   的 socket 等待会把整个程序**永久挂住**（实测：30 s 超时仍未退出，且
-    //   异常展开途中已算出的诊断从未打印）。
-    //
-    // ⚠ 判据是**状态**，**不是**墙钟（仓内纪律：复杂度/行为判据不用墙钟比值）。
-
-    /// [SR-015 / ③] 就绪泵的**停滞**判据 —— 「此刻**没有**可推进的事件」。
-    ///
-    /// 全部满足 ⇒ 停滞 ⇒ 调用方（就绪泵）**必须**停止等待并返回 ⇒ 让作用域
-    /// 退出的 drain 继续走既有的**强制清理**路径（`force_cancel_scope_children`
-    /// ⇒ X-24 的兜底半）⇒ 程序**能退出**。
-    ///
-    /// 1. **没有人**在等某个任务（`awaiting_targets` 空）—— 有人在等时停下
-    ///    会把那个 `AWAIT` 变成**忙等**（泵不再阻塞）⇒ 不算停滞；
-    /// 2. 运行队列**空**；
-    /// 3. 没有**可运行**的任务（没有 `Pending` / `Running`）；
-    /// 4. 调度器侧没有挂起就绪事件（`pending_ready`）；
-    /// 5. 宿主就绪集合里**属于本调度器**的事件**一个都没有**（socket / async
-    ///    两族）—— 别人的事件**不算**（就绪集合是进程级的）。
-    ///
-    /// ⚠ 判据 1 是「正常用途不破坏」的那道闸：服务端的 accept 循环是被
-    ///   `AWAIT` **驱动**的 ⇒ 那一刻 `awaiting_targets` **非空** ⇒ 判据为假
-    ///   ⇒ 泵**继续等**就绪事件（「socket 真正有连接到达时要能等到」）。
-    ///
-    /// ## 调用点（**在 `lib.rs` 那一侧** —— 本 crate 的 `lib.rs` 由并行改动独占）
-    ///
-    /// 作用域退出的排干循环（`Evaluator::scheduler_run_until_idle`）里，socket
-    /// 与 async 两个分支**之前**判一次（两个分支都是 `continue` ⇒ 只在分支里
-    /// 判会漏掉另一族）：
-    ///
-    /// ```text
-    /// if (self.scheduler.socket_waiter_count() > 0
-    ///     || self.scheduler.async_waiter_count() > 0)
-    ///     && self.scheduler.readiness_pump_is_stalled()
-    /// {
-    ///     break;   // 无可推进的事件 ⇒ 交给作用域退出的强制清理
-    /// }
-    /// ```
-    pub fn readiness_pump_is_stalled(&self) -> bool {
-        if !self.awaiting_targets.is_empty() {
-            return false;
-        }
-        if !self.run_queue.is_empty() {
-            return false;
-        }
-        if self
-            .tasks
-            .iter()
-            .any(|t| matches!(t.state, TaskState::Pending | TaskState::Running))
-        {
-            return false;
-        }
-        if !self.pending_ready.is_empty() {
-            return false;
-        }
-        // 宿主就绪集合：**只认自己名下的**（与 `pump_socket_readiness` 同款口径
-        // —— 别人的事件原样留着）。
-        if wlwl_std::tcp::peek_ready()
-            .iter()
-            .any(|sid| self.has_socket_waiter(*sid))
-        {
-            return false;
-        }
-        if wlwl_std::net::async_op::peek_ready()
-            .iter()
-            .any(|op| self.has_async_waiter(*op))
-        {
-            return false;
-        }
         true
     }
 
@@ -2134,13 +1887,6 @@ impl Scheduler {
         if parked.len() < 2 {
             return None;
         }
-        // [SR-015 修复 / 并发册 §17.7] 范围限制第 4 条：「同一通道上互为对端的
-        // 挂起收发双方**不**构成死锁(见 §17.2.1 对端配对)」⇒ 先把那些
-        // 「**能**配对推进」的互为对端摘掉 ⇒ 剩下的才是「没人可唤醒」的那批。
-        let parked = self.exclude_mutual_channel_peers(&parked);
-        if parked.len() < 2 {
-            return None;
-        }
         // Cycle report: list of parked task ids in the order they
         // appear in the scope's `tasks` list (which is the SPAWN
         // registration order). The full cycle analysis (sender ↔
@@ -2148,100 +1894,6 @@ impl Scheduler {
         // extension; for v0.9 L1 we surface the wait-set shape.
         Some(parked)
     }
-
-    /// [SR-015 修复 / 并发册 §17.7] 把「同一通道上**互为对端**」的挂起收发双方
-    /// 从 L1 候选里摘掉。
-    ///
-    /// §17.7 范围限制第 4 条逐字：「同一通道上互为对端的挂起收发双方**不**构成
-    /// 死锁(见 §17.2.1 对端配对)」。
-    ///
-    /// ⚠ **配对判定复用 `channel.rs` 的现成实现**（`try_pair_send` /
-    ///   `try_pair_recv`）⇒ **不另写**一套「能不能配对」的等价判定。
-    /// ⚠ 判定在**通道副本**上做 ⇒ **零副作用**（不真的配对、不动 `buf`、
-    ///   不动等待名单）—— 死锁检测是**只读**的，**不得**改状态。
-    fn exclude_mutual_channel_peers(&self, parked: &[TaskId]) -> Vec<TaskId> {
-        // 候选里的停泊方按「通道 + 方向」分组。
-        let mut senders: Vec<(usize, TaskId)> = Vec::new();
-        let mut receivers: Vec<(usize, TaskId)> = Vec::new();
-        for &id in parked {
-            match self.tasks.get(id.0).map(|t| &t.state) {
-                Some(TaskState::Suspended {
-                    reason: YieldReason::SendingOn(ch),
-                    ..
-                }) => senders.push((ch.0, id)),
-                Some(TaskState::Suspended {
-                    reason: YieldReason::ReceivingOn(ch),
-                    ..
-                }) => receivers.push((ch.0, id)),
-                _ => {}
-            }
-        }
-        if senders.is_empty() || receivers.is_empty() {
-            return parked.to_vec();
-        }
-        // 每条通道上：能配对推进 ⇒ `min(发送方数, 接收方数)` 对**不是**死锁。
-        let mut paired: Vec<TaskId> = Vec::new();
-        let mut slots: Vec<usize> = senders.iter().map(|(s, _)| *s).collect();
-        slots.extend(receivers.iter().map(|(s, _)| *s));
-        slots.sort_unstable();
-        slots.dedup();
-        for slot in slots {
-            let n = senders
-                .iter()
-                .filter(|(s, _)| *s == slot)
-                .count()
-                .min(receivers.iter().filter(|(s, _)| *s == slot).count());
-            if n == 0 {
-                continue;
-            }
-            let Some(ch) = self.channels.get(slot) else {
-                continue;
-            };
-            // ⚠ **配对能不能成功**由 `channel.rs` 的现成判定回答（不在这里另写）。
-            if !channel_can_pair(ch) {
-                continue;
-            }
-            // 按 FIFO 取前 n 个（与 `pop_sender_waiter` / `pop_receiver_waiter`
-            // 同款口径：先到的先配对）。
-            let mut taken = 0usize;
-            for (s, id) in &senders {
-                if *s == slot && taken < n {
-                    paired.push(*id);
-                    taken += 1;
-                }
-            }
-            taken = 0;
-            for (s, id) in &receivers {
-                if *s == slot && taken < n {
-                    paired.push(*id);
-                    taken += 1;
-                }
-            }
-        }
-        parked
-            .iter()
-            .copied()
-            .filter(|t| !paired.contains(t))
-            .collect()
-    }
-}
-
-/// [SR-015] 复用 `channel.rs` 的**现成配对判定**（`try_pair_send` /
-///   `try_pair_recv`）回答「这条通道上的挂起收发双方**能**配对推进吗」。
-///
-/// ⚠ 判定在**通道副本**上做 ⇒ **零副作用**（不真的配对、不动 `buf`、
-///   不动等待名单）—— 死锁检测是**只读**的，**不得**改状态。
-fn channel_can_pair(ch: &crate::channel::Channel) -> bool {
-    let mut probe = crate::channel::Channel::new(ch.id, ch.generation, ch.capacity);
-    probe.closed = ch.closed;
-    probe.sender_waiters = ch.sender_waiters.clone();
-    probe.sender_waiter_values = ch.sender_waiter_values.clone();
-    probe.receiver_waiters = ch.receiver_waiters.clone();
-    // 发送侧：能把值**直接交给**某个停泊接收方（同步通道）⇒ 可配对。
-    let send_side = probe.try_pair_send(Value::Null).is_some();
-    // 接收侧：能**取走**某个停泊发送方的值 ⇒ 可配对。
-    let recv_side = probe.try_pair_recv().is_some();
-    send_side || recv_side
 }
 
 impl crate::channel::Channel {
@@ -2913,33 +2565,14 @@ mod tests {
 
         let cancelled = s.cancel_suspended_task(task_id);
         assert!(cancelled);
-        // Post: Cancelled (terminal), out of run queue, **通道等待登记已清**.
+        // Post: Cancelled (terminal), out of run queue, wait list
+        // untouched (caller's channel.rs::close path handles cleanup).
         assert!(matches!(s.tasks[0].state, TaskState::Cancelled));
         assert_eq!(s.run_queue.len(), 0);
-        // [SR-039] 取消 ⇒ **清空通道等待登记**（并发册附录 H.4.3 逐字：
-        // 「若 τ 停泊在通道 `ch` 上,清空它的等待登记」）。
-        //
-        // ⚠ **本用例原来钉的是相反的行为**（旧断言：
-        //   `assert_eq!(s.channels[0].receiver_waiters, vec![task_id])`,
-        //   注释写「cancel_suspended_task does NOT pop the channel waiter;
-        //   that's the channel-close path's job」）。
-        //   那条注释把**两件不同的事**混成了一件：
-        //   * 「通道**关闭**时清空该通道上**所有**等待者」——那是
-        //     `Channel::close` 的职责（它把两张名单整体换出）；
-        //   * 「**单个任务**被取消时清空**它自己**的等待登记」——那是
-        //     H.4.3 对取消的规定，原实现**独缺**这一支（socket / async /
-        //     定时器三支都有）。
-        //   ⇒ 旧断言钉住的是**缺陷**，不是契约：不清登记 ⇒
-        //     ① 已取消的任务仍留在等待名单里 ⇒ 对端来配对时会把值交给一个
-        //        **死任务**（幽灵交接）；
-        //     ② 停泊的**发送方**被取消时，它要发的值仍留在通道的
-        //        `sender_waiter_values` 里（同步通道 buf 残留值）⇒ 后来者
-        //        会收到一个本不该存在的值。
-        assert!(
-            s.channels[0].receiver_waiters.is_empty(),
-            "H.4.3: cancelling a task parked on a channel must clear its wait \
-             registration — otherwise a later peer pairs with a dead task"
-        );
+        // cancel_suspended_task does NOT pop the channel waiter;
+        // that's the channel-close path's job. The wait list still
+        // holds the task id for diagnostics / leak detection.
+        assert_eq!(s.channels[0].receiver_waiters, vec![task_id]);
     }
 
     #[test]

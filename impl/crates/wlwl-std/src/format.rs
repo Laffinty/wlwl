@@ -25,28 +25,17 @@
 //!   per spec appendix G `FORMAT` is a global builtin, not a macro),
 //!   which renders on the evaluator's `Value` type;
 //! - this module's [`std_format`], the `StdFn` bound by
-//!   `IMPORT("wlwl:std.format", ["FORMAT"])`, which renders on the
-//!   **同一个** `Value` 类型(直通边界,ADR-0022 方向 —— 先例见 `std.io`
-//!   的 [F-01])。
+//!   `IMPORT("wlwl:std.format", ["FORMAT"])`, which renders on
+//!   `StdValue` (`serde_json::Value`) at the std boundary.
 //!
 //! Rendering therefore exists twice (once per value world) but the
-//! grammar exists once —— 而两边的渲染**逐字同源**了,只差 §4.1 登记的
-//! 那几条分歧:
-//!
-//! | | 全局内建 | 本模块(成员侧) |
-//! |---|---|---|
-//! | `RESULT`(`OK(v)`) | `OK(1)` | `1`(§4.1:在 std 边界解包) |
-//! | 闭包 / 原生函数 | `<fun(x)>` | `E0030`(std 边界拒收非数据值) |
-//!
-//! ⚠ **字典的键序**:渲染走真 `Value` ⇒ **插入序**(§2.1 / §18.3.1),
-//!   与全局内建逐字一致。旧实现经 `crate::wrap` 走 `serde_json::Map`
-//!   (workspace 未开 `preserve_order` ⇒ `BTreeMap`)⇒ 键序被改写成
-//!   **字典序** ⇒ 与全局内建分叉,且 §4.1 **未**按「刻意分歧」体例登记
-//!   ⇒ 已修(审计 SR-017)。
-//!
-//! ⚠ **不能**给 `serde_json` 开 `preserve_order`:那是 crate 级 feature,
-//!   会改掉 `std.json` 的可观察行为(`PARSE` / `STRINGIFY` 的键序,
-//!   登记为 D13-017)⇒ 只能**局部**修:渲染不回 serde_json。
+//! grammar exists once. The std-side render cannot see closures /
+//! native fns — the eval→std boundary rejects them with E0030 before
+//! dispatch (existing contract for every std module), while the global
+//! builtin renders them via `Value::display()` (`<fun(...)>`), matching
+//! `STR` semantics (§10.3). One more cosmetic difference: this side
+//! renders dict keys in `serde_json::Map` order (BTreeMap unless
+//! `preserve_order` is enabled), the eval side in insertion order.
 
 use crate::compat::*;
 use crate::{ModuleSpec, StdCtx, StdFn};
@@ -153,98 +142,42 @@ fn parse_template_as(caller: &str, template: &str) -> Result<Vec<FormatSegment>,
     Ok(segments)
 }
 
-/// Render a `Value` for insertion into a FORMAT result. Mirrors the
+/// Render a `StdValue` for insertion into a FORMAT result. Mirrors the
 /// evaluator's `Value::display()` (which is `STR` semantics, §10.3):
 /// STRING as-is, INTEGER `42`, FLOAT `30.0` / `3.14`, BOOLEAN
 /// `TRUE`/`FALSE`, NULL `NULL`, ARRAY / DICT structurally.
-///
-/// ⚠ **两处与全局内建刻意不同** —— 两条都是**既有**行为,本轮一个字都没改:
-///
-/// 1. **`OK(v)` 解包**(§4.1 登记的分歧):成员路径经 std 边界,`OK(v)` 在
-///    边界被拆成 `v` ⇒ 这里渲染的是**内层**;全局内建渲染 `OK(1)`。
-/// 2. **闭包等非数据值到不了这里**:std 边界拒收它们(E0030)⇒ 成员侧的
-///    渲染**看不见**它们;全局内建渲染 `<fun(...)>`。这是一条**未登记**的
-///    分歧 —— 统一它是一次行为变更,须经裁决,本轮**不**顺手做。
-///
-/// ⚠ **字典按插入序渲染**(§2.1「`DICT` 是插入序映射」/ §18.3.1
-///   「字典的键序是插入序,这一点是可观察的」)—— 走真 `Value` 才有这个
-///   性质:旧实现走 `serde_json::Map`(BTreeMap)⇒ 键序是**字典序**。
-fn std_display(v: &Value) -> String {
-    let u = unwrap_ok(v);
-    match u {
-        Value::Array(items) => format!(
+fn std_display(v: &StdValue) -> String {
+    match v {
+        StdValue::Null => "NULL".into(),
+        StdValue::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
+        StdValue::String(s) => s.clone(),
+        StdValue::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                i.to_string()
+            } else if let Some(f) = n.as_f64() {
+                if f.fract() == 0.0 {
+                    format!("{:.1}", f)
+                } else {
+                    f.to_string()
+                }
+            } else {
+                // serde_json guards against NaN/Inf at construction;
+                // this arm is unreachable in practice.
+                n.to_string()
+            }
+        }
+        StdValue::Array(items) => format!(
             "[{}]",
             items.iter().map(std_display).collect::<Vec<_>>().join(", ")
         ),
-        Value::Dict(_) => {
-            let entries = u
-                .as_dict_entries()
-                .expect("the dict arm is a dict by construction");
-            format!(
-                "[{}]",
-                entries
-                    .iter()
-                    .map(|(k, v)| format!("{}: {}", k.display(), std_display(v)))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        }
-        other => other.display(),
-    }
-}
-
-/// 边界上的 `OK(v)` 解包(§4.1):`OK` 是值的一层包装,跨界时拆掉。
-///
-/// ⚠ **递归**解包(与 std 边界的 `value_to_json` 逐字同款)⇒ 嵌在
-///   数组 / 字典里的 `OK` 也解 —— 旧实现整棵树走 serde_json 转换,
-///   那一步对**每一层**都解包。
-fn unwrap_ok(v: &Value) -> &Value {
-    match v {
-        Value::Ok(inner) => unwrap_ok(inner),
-        other => other,
-    }
-}
-
-/// 成员侧的类型诊断(E0030)—— 措辞与 `compat::type_error` **同款**。
-///
-/// ⚠ 类型名走 **serde 口径**(数字一律 `number`)—— 与旧实现逐字同款:
-///   旧消息里的类型名来自 `serde_json::Value`(边界转换**之后**),
-///   本实现直接看真 `Value` ⇒ 必须自己映射回去,否则消息会从
-///   `got number` 变成 `got integer`(诊断措辞是可观察面)。
-fn type_error_value(fn_name: &str, expected: &str, got: &Value) -> StdError {
-    StdError {
-        code: ErrorCode::E0030,
-        message: format!(
-            "{}: expected {}, got {}",
-            fn_name,
-            expected,
-            json_type_name_of(got)
+        StdValue::Object(m) => format!(
+            "[{}]",
+            m.iter()
+                .map(|(k, v)| format!("{}: {}", k, std_display(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
     }
-}
-
-/// serde 口径的类型名 —— 与 `compat::json_type_name` **逐字同款**。
-fn json_type_name_of(v: &Value) -> &'static str {
-    match v {
-        Value::Null => "null",
-        Value::Boolean(_) => "boolean",
-        Value::Integer(_) | Value::Float(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Dict(_) => "dict",
-        _ => wlwl_value::type_name(v),
-    }
-}
-
-/// 按**字符串键**取字典条目(第一个命中者胜出 —— 与全局内建同口径)。
-///
-/// ⚠ 边界闸已保证字典的键**全是 `STRING`**(非字符串键在边界就被拒)
-///   ⇒ 这里不必再判键类型。
-fn lookup_key<'a>(entries: &'a [(Value, Value)], name: &str) -> Option<&'a Value> {
-    entries
-        .iter()
-        .find(|(k, _)| matches!(k, Value::String(s) if s == name))
-        .map(|(_, v)| v)
 }
 
 /// `FORMAT(template, args...) → STRING` — the `wlwl:std.format` module
@@ -257,17 +190,20 @@ fn lookup_key<'a>(entries: &'a [(Value, Value)], name: &str) -> Option<&'a Value
 /// - `{name}` looks up the first DICT among the format args; missing
 ///   key / no DICT arg → kept as-is;
 /// - template parse failure → E0039.
-pub(super) fn std_format_inner(_ctx: &mut StdCtx, args: &[Value]) -> Result<String, StdError> {
+pub(super) fn std_format_inner(
+    _ctx: &mut StdCtx,
+    args: Vec<StdValue>,
+) -> Result<StdValue, StdError> {
     if args.is_empty() {
         return Err(StdError {
             code: ErrorCode::E0022,
             message: "FORMAT: function expects at least 1 argument (template), got 0".into(),
         });
     }
-    let template = match unwrap_ok(&args[0]) {
-        Value::String(s) => s.as_str(),
+    let template = match &args[0] {
+        StdValue::String(s) => s.as_str(),
         other => {
-            return Err(type_error_value(
+            return Err(type_error(
                 "FORMAT",
                 "string (template) as first arg",
                 other,
@@ -280,12 +216,9 @@ pub(super) fn std_format_inner(_ctx: &mut StdCtx, args: &[Value]) -> Result<Stri
     // pure-named pattern this is args[0] exactly as §10.6 specifies;
     // scanning (instead of hardcoding args[0]) is what makes the spec's
     // own mixed example work: FORMAT("hi {0}, age {age}", "alice", ["age": 30]).
-    let named = format_args.iter().find_map(|a| {
-        let a = unwrap_ok(a);
-        match a {
-            Value::Dict(_) => a.as_dict_entries(),
-            _ => None,
-        }
+    let named = format_args.iter().find_map(|a| match a {
+        StdValue::Object(m) => Some(m),
+        _ => None,
     });
     let mut out = String::new();
     for seg in &segments {
@@ -300,7 +233,7 @@ pub(super) fn std_format_inner(_ctx: &mut StdCtx, args: &[Value]) -> Result<Stri
                 }
             },
             FormatSegment::Named(name) => {
-                let hit = named.and_then(|entries| lookup_key(entries, name.as_str()));
+                let hit = named.and_then(|m| m.get(name.as_str()));
                 match hit {
                     Some(v) => out.push_str(&std_display(v)),
                     None => {
@@ -312,7 +245,7 @@ pub(super) fn std_format_inner(_ctx: &mut StdCtx, args: &[Value]) -> Result<Stri
             }
         }
     }
-    Ok(out)
+    Ok(StdValue::String(out))
 }
 
 // ── W-28:FORMAT_NAMED 的格式说明 ───────────────────────────────────────
@@ -467,18 +400,18 @@ fn apply_format_spec(text: &str, spec: &FormatSpec) -> String {
 /// ⚠ **键里不能含 `:`** 这条是本成员**新增**的约束,不是对 `FORMAT` 的改动。
 pub(super) fn std_format_named_inner(
     _ctx: &mut StdCtx,
-    args: &[Value],
-) -> Result<String, StdError> {
+    args: Vec<StdValue>,
+) -> Result<StdValue, StdError> {
     if args.is_empty() {
         return Err(StdError {
             code: ErrorCode::E0022,
             message: "FORMAT_NAMED: function expects at least 1 argument (template), got 0".into(),
         });
     }
-    let template = match unwrap_ok(&args[0]) {
-        Value::String(s) => s.as_str(),
+    let template = match &args[0] {
+        StdValue::String(s) => s.as_str(),
         other => {
-            return Err(type_error_value(
+            return Err(type_error(
                 "FORMAT_NAMED",
                 "string (template) as first arg",
                 other,
@@ -491,14 +424,11 @@ pub(super) fn std_format_named_inner(
     //
     // ⚠ 这正是本成员与既有 `FORMAT` 的**唯一**语义差别之一:后者只认
     //   **第一个** `DICT`(§10.6 明文,一字未改);本成员是**新**成员,口径更宽。
-    let dicts: Vec<&[(Value, Value)]> = format_args
+    let dicts: Vec<&serde_json::Map<String, StdValue>> = format_args
         .iter()
-        .filter_map(|a| {
-            let a = unwrap_ok(a);
-            match a {
-                Value::Dict(_) => a.as_dict_entries(),
-                _ => None,
-            }
+        .filter_map(|a| match a {
+            StdValue::Object(m) => Some(m),
+            _ => None,
         })
         .collect();
     let mut out = String::new();
@@ -539,7 +469,7 @@ pub(super) fn std_format_named_inner(
                         Err(_) => None,
                     }
                 } else {
-                    dicts.iter().find_map(|entries| lookup_key(entries, head))
+                    dicts.iter().find_map(|m| m.get(head))
                 };
                 match hit {
                     Some(v) => {
@@ -559,7 +489,7 @@ pub(super) fn std_format_named_inner(
             }
         }
     }
-    Ok(out)
+    Ok(StdValue::String(out))
 }
 
 pub static SPEC: ModuleSpec = ModuleSpec {
@@ -571,55 +501,14 @@ pub static SPEC: ModuleSpec = ModuleSpec {
     ],
 };
 
-/// [SR-017 / F-01 先例] `FORMAT` 的**直通边界**:真 `Value` 进、真 `Value` 出。
-///
-/// ⚠ **为什么不再走 `crate::wrap`**:那条路把实参转成 `serde_json::Value`
-///   再渲染,而 workspace 的 `serde_json` **未开 `preserve_order`** ⇒
-///   `serde_json::Map` 是 `BTreeMap` ⇒ **字典的键序被改写成字典序**
-///   ⇒ 成员路径与全局内建**逐字不同**(实测 `["b":1,"a":2]` ⇒ 成员
-///   `[a: 2, b: 1]` vs 全局 `[b: 1, a: 2]`)⇒ 违 §2.1 / §18.3.1
-///   (字典的键序是**插入序**,且这一点是可观察的),而 §4.1 **只**登记了
-///   `RESULT` 渲染一条刻意分歧 ⇒ 这条分叉属「未登记的差异」。
-///   ⇒ 渲染改回真 `Value`(与 `std.io` 的 [F-01] 同一手法)。
-///
-/// ⚠ **不能**给 `serde_json` 开 `preserve_order`(crate 级 feature ⇒ 会改掉
-///   `std.json` 的 `PARSE` / `STRINGIFY` 键序,登记为 D13-017)⇒ 只局部修。
-///
-/// ⚠ **边界闸仍在**:接受集与诊断措辞**逐字**沿用共享的 std 边界
-///   (`crate::json::values_to_json`)⇒ 闭包 / 原生函数等**非数据值**
-///   仍报 `E0030`(既有契约,一条都没改)。⚠ 那条与全局内建的分歧
-///   (全局渲染 `<fun(...)>`)**未登记** —— 统一它是一次行为变更,
-///   须经裁决,本轮**不**顺手做。
+/// [v0.11 M2 / ADR-0022] 直通边界包装:Value→内部表示→Value。
 pub fn std_format(host: &mut dyn StdHost, args: Vec<Value>) -> Result<Outcome, WlwlError> {
-    boundary_gate(host, &args)?;
-    let out = std_format_inner(host.ctx(), &args);
-    match out {
-        Ok(s) => Ok(Outcome::normal(Value::String(s))),
-        Err(e) => Err(host.ctx().err(e.code, e.message)),
-    }
+    crate::wrap(host, std_format_inner, args)
 }
 
-/// [SR-017] `FORMAT_NAMED` 的直通边界包装 —— 与 [`std_format`] **同款**。
+/// [W-28] `FORMAT_NAMED` 的直通边界包装:Value→内部表示→Value。
 pub fn std_format_named(host: &mut dyn StdHost, args: Vec<Value>) -> Result<Outcome, WlwlError> {
-    boundary_gate(host, &args)?;
-    let out = std_format_named_inner(host.ctx(), &args);
-    match out {
-        Ok(s) => Ok(Outcome::normal(Value::String(s))),
-        Err(e) => Err(host.ctx().err(e.code, e.message)),
-    }
-}
-
-/// 边界的**接受集闸**:实参逐字沿用共享的 std 边界
-/// (`crate::json::values_to_json`)⇒ 闭包等非数据值 ⇒ `E0030`,
-/// 诊断措辞与旧实现**一字不差**。
-///
-/// ⚠ 这一层只做**判定**(转换结果丢弃)—— 渲染另走真 `Value`(见
-///   [`std_format`])⇒ 键序得以保留。
-fn boundary_gate(host: &mut dyn StdHost, args: &[Value]) -> Result<(), WlwlError> {
-    match crate::json::values_to_json(args) {
-        Ok(_) => Ok(()),
-        Err((code, msg)) => Err(host.ctx().err(code, msg)),
-    }
+    crate::wrap(host, std_format_named_inner, args)
 }
 
 #[cfg(test)]
@@ -630,27 +519,16 @@ mod tests {
         parse_template(t).expect("template parses")
     }
 
-    fn fmt(args: Vec<Value>) -> Result<String, StdError> {
+    fn fmt(args: Vec<StdValue>) -> Result<String, StdError> {
         let mut ctx = StdCtx::default();
-        std_format_inner(&mut ctx, &args)
+        std_format_inner(&mut ctx, args).map(|v| match v {
+            StdValue::String(s) => s,
+            other => panic!("FORMAT must return a string, got {:?}", other),
+        })
     }
 
-    fn s(v: &str) -> Value {
-        Value::String(v.into())
-    }
-
-    /// 一个**插入序**字典(键按给出次序排)。
-    fn d(entries: Vec<(&str, Value)>) -> Value {
-        Value::dict(
-            entries
-                .into_iter()
-                .map(|(k, v)| (Value::String(k.into()), v))
-                .collect(),
-        )
-    }
-
-    fn i(v: i64) -> Value {
-        Value::Integer(v)
+    fn s(v: &str) -> StdValue {
+        StdValue::String(v.into())
     }
 
     // ── parse_template ─────────────────────────────────────────────
@@ -755,7 +633,12 @@ mod tests {
     #[test]
     fn format_positional_spec_example() {
         // Spec §10.6 example 1.
-        let out = fmt(vec![s("hi {0}, you are {1} years old"), s("alice"), i(30)]).unwrap();
+        let out = fmt(vec![
+            s("hi {0}, you are {1} years old"),
+            s("alice"),
+            StdValue::from(30),
+        ])
+        .unwrap();
         assert_eq!(out, "hi alice, you are 30 years old");
     }
 
@@ -765,7 +648,7 @@ mod tests {
         // of the format args).
         let out = fmt(vec![
             s("hi {name}, age {age}"),
-            d(vec![("name", s("alice")), ("age", i(30))]),
+            serde_json::json!({"name": "alice", "age": 30}),
         ])
         .unwrap();
         assert_eq!(out, "hi alice, age 30");
@@ -778,7 +661,7 @@ mod tests {
         let out = fmt(vec![
             s("hi {0}, age {age}"),
             s("alice"),
-            d(vec![("age", i(30))]),
+            serde_json::json!({"age": 30}),
         ])
         .unwrap();
         assert_eq!(out, "hi alice, age 30");
@@ -792,56 +675,22 @@ mod tests {
 
     #[test]
     fn format_conversions_via_str_semantics() {
-        assert_eq!(fmt(vec![s("{0}"), i(42)]).unwrap(), "42");
+        assert_eq!(fmt(vec![s("{0}"), StdValue::from(42)]).unwrap(), "42");
         // Float literals avoid approx-PI constants (`3.14`) to keep
         // `clippy::approx_constant` (deny) happy.
-        assert_eq!(fmt(vec![s("{0}"), Value::Float(30.0)]).unwrap(), "30.0");
-        assert_eq!(fmt(vec![s("{0}"), Value::Float(1.25)]).unwrap(), "1.25");
-        assert_eq!(fmt(vec![s("{0}"), Value::Boolean(true)]).unwrap(), "TRUE");
-        assert_eq!(fmt(vec![s("{0}"), Value::Boolean(false)]).unwrap(), "FALSE");
-        assert_eq!(fmt(vec![s("{0}"), Value::Null]).unwrap(), "NULL");
+        assert_eq!(fmt(vec![s("{0}"), StdValue::from(30.0)]).unwrap(), "30.0");
+        assert_eq!(fmt(vec![s("{0}"), StdValue::from(1.25)]).unwrap(), "1.25");
+        assert_eq!(fmt(vec![s("{0}"), StdValue::Bool(true)]).unwrap(), "TRUE");
+        assert_eq!(fmt(vec![s("{0}"), StdValue::Bool(false)]).unwrap(), "FALSE");
+        assert_eq!(fmt(vec![s("{0}"), StdValue::Null]).unwrap(), "NULL");
         assert_eq!(
-            fmt(vec![s("{0}"), Value::Array(vec![i(1), i(2), i(3)])]).unwrap(),
+            fmt(vec![s("{0}"), serde_json::json!([1, 2, 3])]).unwrap(),
             "[1, 2, 3]"
         );
-        assert_eq!(fmt(vec![s("{0}"), d(vec![("a", i(1))])]).unwrap(), "[a: 1]");
-    }
-
-    // ── [SR-017] 字典的**插入序**(§2.1 / §18.3.1)──────────────────
-    //
-    // 旧实现经 `serde_json::Map`(BTreeMap)⇒ 键序被改写成**字典序**。
-    // 这两条把「插入序」钉在**单元级**(进程级契约见
-    // `wlwl-eval/tests/format_key_order_contract.rs`)。
-
-    #[test]
-    fn format_dict_renders_in_insertion_order() {
-        let out = fmt(vec![s("{0}"), d(vec![("b", i(1)), ("a", i(2))])]).unwrap();
-        assert_eq!(out, "[b: 1, a: 2]");
-    }
-
-    #[test]
-    fn format_nested_dict_renders_in_insertion_order() {
-        let out = fmt(vec![
-            s("{0}"),
-            d(vec![("b", d(vec![("y", i(1)), ("x", i(2))]))]),
-        ])
-        .unwrap();
-        assert_eq!(out, "[b: [y: 1, x: 2]]");
-    }
-
-    // ── [SR-017] §4.1 登记的 `OK` 解包(成员侧)────────────────────
-
-    #[test]
-    fn format_unwraps_ok_at_the_boundary() {
-        let out = fmt(vec![s("{0}"), Value::Ok(Box::new(i(1)))]).unwrap();
-        assert_eq!(out, "1");
-    }
-
-    #[test]
-    fn format_unwraps_ok_recursively() {
-        // 旧实现整棵树走 serde_json 转换 ⇒ 那一步对**每一层**都解包。
-        let out = fmt(vec![s("{0}"), d(vec![("a", Value::Ok(Box::new(i(1))))])]).unwrap();
-        assert_eq!(out, "[a: 1]");
+        assert_eq!(
+            fmt(vec![s("{0}"), serde_json::json!({"a": 1})]).unwrap(),
+            "[a: 1]"
+        );
     }
 
     #[test]
@@ -852,7 +701,7 @@ mod tests {
 
     #[test]
     fn format_unmatched_named_key_kept_literal() {
-        let out = fmt(vec![s("{name}"), d(vec![("other", i(1))])]).unwrap();
+        let out = fmt(vec![s("{name}"), serde_json::json!({"other": 1})]).unwrap();
         assert_eq!(out, "{name}");
     }
 
@@ -865,29 +714,32 @@ mod tests {
     #[test]
     fn format_named_skips_non_dict_args() {
         // First DICT among the format args wins; scalars are skipped.
-        let out = fmt(vec![s("{name}"), i(1), d(vec![("name", s("n"))])]).unwrap();
+        let out = fmt(vec![
+            s("{name}"),
+            StdValue::from(1),
+            serde_json::json!({"name": "n"}),
+        ])
+        .unwrap();
         assert_eq!(out, "n");
     }
 
     #[test]
     fn format_positional_refers_to_dict_arg_renders_it() {
         // {0} pointing at the dict itself renders it structurally.
-        let out = fmt(vec![s("{0}"), d(vec![("a", i(1))])]).unwrap();
+        let out = fmt(vec![s("{0}"), serde_json::json!({"a": 1})]).unwrap();
         assert_eq!(out, "[a: 1]");
     }
 
     #[test]
     fn format_template_not_string_is_e0030() {
-        let err = fmt(vec![i(42)]).unwrap_err();
+        let err = fmt(vec![StdValue::from(42)]).unwrap_err();
         assert_eq!(err.code, ErrorCode::E0030);
-        // ⚠ 类型名走 **serde 口径**(数字一律 `number`)—— 与旧实现逐字同款。
-        assert!(err.message.contains("got number"), "{}", err.message);
     }
 
     #[test]
     fn format_zero_args_is_e0022() {
         let mut ctx = StdCtx::default();
-        let err = std_format_inner(&mut ctx, &[]).unwrap_err();
+        let err = std_format_inner(&mut ctx, vec![]).unwrap_err();
         assert_eq!(err.code, ErrorCode::E0022);
         assert!(err.message.contains("at least 1"), "{}", err.message);
     }

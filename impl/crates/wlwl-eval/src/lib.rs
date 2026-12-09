@@ -1860,15 +1860,6 @@ fn builtin_len(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
         Value::String(s) => s.chars().count() as i64,
         Value::Array(a) => a.len() as i64,
         Value::Dict(d) => d.len() as i64,
-        // ⚠ [SR-009 · 2026-11-30] 累加器 cell(数组版):键数/元素数与普通数组
-        //   **逐字相同**(读的是同一份载荷)。少了这一臂,`LEN(a)` 在识别命中的
-        //   循环里会报 `E0030: LEN: expected string/array/dict, got array`
-        //   —— 诊断文案**自相矛盾**(说期待 array、又说拿到 array)⇒ 那是
-        //   **可观察的语义破坏**(程序原本能跑,优化后报错)。
-        Value::Cell(c) => c.borrow().len() as i64,
-        // ⚠ 字符串累加器 cell(`G-17`):长度与普通字符串**逐字相同**
-        //   (`CellStr::chars()` 就是 `LEN` 的口径 —— 码点数,不是字节数)。
-        Value::CellStr(c) => c.chars() as i64,
         // ⚠ [ADR-0035 D4] 累加器 cell:键数与普通字典**逐字相同**(读的是同一
         //   份载荷)。少了这一臂,`LEN(d)` 在识别命中的循环里会报 `E0030` ——
         //   那是**可观察的语义破坏**(程序原本能跑,优化后报错)。
@@ -1932,20 +1923,10 @@ fn builtin_int(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
         Value::Integer(i) => Ok(Outcome::normal(Value::Integer(*i))),
         Value::Float(f) => {
             // Rust's `as i64` on f64 truncates toward zero (matches
-            // spec §9.5 row 7). Out-of-range (NaN, or ±Inf) must be
-            // rejected outright.
-            //
-            // ⚠ [SR-030 · 2026-12-08] 两处口径修正:
-            //   ① **Rust 的 `as` 是饱和转换,不是回绕** —— `2^63 as i64` 得
-            //      `i64::MAX`(不是 `i64::MIN`);旧注释说的「wrapping cast」
-            //      **早已过时**。
-            //   ② **上界必须是 `>=`**:`i64::MAX as f64` 精确等于 **2^63**
-            //      (f64 装不下 `i64::MAX` 本身),所以 `2^63` 这个值**恰好
-            //      等于**上界 ⇒ 旧的 `>` 判它「在范围内」⇒ 静默饱和成
-            //      `i64::MAX` ⇒ **静默丢精度**。⇒ 改成 `>=` ⇒ `2^63` 报 E0035。
-            //      下界**不动**:`i64::MIN as f64` 精确等于 `-2^63`,而 `-2^63`
-            //      **是合法的 i64** ⇒ 必须用 `<` 才不会误拒它。
-            if !f.is_finite() || *f >= (i64::MAX as f64) || *f < (i64::MIN as f64) {
+            // spec §9.5 row 7). Out-of-range (|f| > i64::MAX, or NaN,
+            // or +Inf / -Inf) produces `i64::MIN` from a wrapping cast
+            // — we detect that and report E0035 instead.
+            if !f.is_finite() || *f > (i64::MAX as f64) || *f < (i64::MIN as f64) {
                 return Err(builtin_error(
                     ErrorCode::E0035,
                     "INT",
@@ -2101,64 +2082,17 @@ fn builtin_ends_with(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcom
     }
 }
 
-/// [SR-031] 单次字符串构造（`REPEAT` / `PAD_START` / `PAD_END`）的**结果长度
-/// 上限**（字节）。
-///
-/// ⚠ **口径直接复用，不另立第三个数字**（D13-021 的做法）：与
-/// `std.compress` 的 `MAX_DECOMPRESSED`（`std.fs` 称之为「语言值里一个字节
-/// 数组能有多大」的**唯一**口径）**同值同源** —— `std.fs` 的
-/// `MAX_WRITE_BYTES` 就是这么写的。
-///
-/// ⚠ **规范侧没有对应条款**：语言核心册 §10.5 的 `REPEAT` / `PAD_*` 只有
-/// 签名、**没有失败列** ⇒ 这个上限是**实现自定**的护栏（同
-/// `MAX_CALL_DEPTH` 的体例），越限以 `E0035`（数值越界）报。
-pub const MAX_STRING_BYTES: usize = wlwl_std::compress::MAX_DECOMPRESSED;
-
 /// `REPEAT(s, n)` — `n` copies of `s`. n must be ≥ 0 (negative → E0030).
 fn builtin_repeat(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
     let (s, n) = expect_arity2("REPEAT", &args)?;
     match (s, n) {
         (Value::String(s), Value::Integer(n)) if *n >= 0 => {
-            // ⚠ [SR-031] **空串直接短路**：修复前 `REPEAT("", 10^18)` 会进入
-            // `str::repeat` 的 10^18 次循环（结果恒为 `""`）⇒ 那不是 abort，
-            // 是**近乎不返回** ⇒ 同样不可接受。
-            if s.is_empty() {
-                return Ok(Outcome::normal(Value::String(String::new())));
-            }
-            // ⚠ [SR-031] **上限在分配之前判定**：修复前这里直接
-            // `s.repeat(n)` ⇒ 分配失败走 `handle_alloc_error` ⇒ 进程
-            // **abort**（不是 panic、没有诊断、退出码无归属）⇒ 语言核心册
-            // §11 的「失败可见」被破坏。
-            //
-            // 判定分两格：
-            // ① `n × len` 溢出整数域 ⇒ 数值越界（语言核心册 §2.2：整数
-            //    运算溢出抛 `E0035`）；
-            // ② 结果字节数超出 [`MAX_STRING_BYTES`] ⇒ 同样以 `E0035` 报
-            //    （规范 §11.3 的 `E0035` 行只写了「整数运算溢出；浮点转整数
-            //    越界」⇒「结果长度超出上限」这一格属**待登记的差异项**，
-            //    见审计报告 §11.1）。
-            let total = (*n as u64).checked_mul(s.len() as u64).ok_or_else(|| {
-                builtin_error(
-                    ErrorCode::E0035,
-                    "REPEAT",
-                    format!(
-                        "result length overflows the integer range (n = {n} × {} bytes)",
-                        s.len()
-                    ),
-                )
-            })?;
-            if total > MAX_STRING_BYTES as u64 {
-                return Err(builtin_error(
-                    ErrorCode::E0035,
-                    "REPEAT",
-                    format!(
-                        "result length {total} bytes exceeds the {MAX_STRING_BYTES}-byte limit"
-                    ),
-                ));
-            }
-            // ⚠ `n` 已被上面的上限夹住（`len ≥ 1` ⇒ `n ≤ total ≤ 64 MiB`）
-            // ⇒ 这里转 `usize` 不会截断。
-            Ok(Outcome::normal(Value::String(s.repeat(*n as usize))))
+            // Spec §9.5: integer arithmetic uses saturating semantics.
+            // `String::repeat(usize)` panics on overflow, so we cap at
+            // `isize::MAX` (≈ 9.2 EB on 64-bit) — same trade-off as
+            // the operator machinery in `builtin_add_integer`.
+            let n_usize = (*n as u64).min(usize::MAX as u64) as usize;
+            Ok(Outcome::normal(Value::String(s.repeat(n_usize))))
         }
         (Value::String(_), Value::Integer(_)) => Err(type_error(
             "REPEAT",
@@ -2169,49 +2103,22 @@ fn builtin_repeat(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> 
 }
 
 /// `PAD_START(s, n, c)` / `PAD_END(s, n, c)` share a helper.
-///
-/// ⚠ [SR-031] **上限在分配之前判定**（同 `builtin_repeat`）：`n` 是**码点数**，
-/// 而分配按**字节**算 ⇒ 结果字节数 = `s.len() + (n − 码点数) × c.len_utf8()`
-/// —— 这是**精确值**（不是估计）⇒ 算完再判 ⇒ 分配永不超限。
-fn pad_with(op: &str, s: &str, n: i64, c: char) -> WlwlResult<String> {
-    let len = s.chars().count() as u64;
-    // 负数按 0 处理（与修复前 `(*n).max(0)` 同口径）。
-    let target = if n < 0 { 0u64 } else { n as u64 };
-    if target <= len {
-        return Ok(s.to_string());
+fn pad_with(s: &str, n: usize, c: char, side: &str) -> String {
+    let len = s.chars().count();
+    if len >= n {
+        return s.to_string();
     }
-    let pad_count = target - len;
-    let pad_bytes = pad_count.checked_mul(c.len_utf8() as u64).ok_or_else(|| {
-        builtin_error(
-            ErrorCode::E0035,
-            op,
-            format!("result length overflows the integer range (n = {n})"),
-        )
-    })?;
-    let total = (s.len() as u64).checked_add(pad_bytes).ok_or_else(|| {
-        builtin_error(
-            ErrorCode::E0035,
-            op,
-            format!("result length overflows the integer range (n = {n})"),
-        )
-    })?;
-    if total > MAX_STRING_BYTES as u64 {
-        return Err(builtin_error(
-            ErrorCode::E0035,
-            op,
-            format!("result length {total} bytes exceeds the {MAX_STRING_BYTES}-byte limit"),
-        ));
-    }
-    let pad: String = std::iter::repeat_n(c, pad_count as usize).collect();
-    let mut out = String::with_capacity(total as usize);
-    if op == "PAD_START" {
+    let pad_count = n - len;
+    let pad: String = std::iter::repeat_n(c, pad_count).collect();
+    let mut out = String::with_capacity(n);
+    if side == "start" {
         out.push_str(&pad);
         out.push_str(s);
     } else {
         out.push_str(s);
         out.push_str(&pad);
     }
-    Ok(out)
+    out
 }
 
 /// `PAD_START(s, n, c)` — pad to length `n` with `c` on the left.
@@ -2226,11 +2133,11 @@ fn builtin_pad_start(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcom
                 )
             })?;
             Ok(Outcome::normal(Value::String(pad_with(
-                "PAD_START",
                 s,
-                *n,
+                (*n).max(0) as usize,
                 pad_char,
-            )?)))
+                "start",
+            ))))
         }
         _ => Err(type_error(
             "PAD_START",
@@ -2251,8 +2158,11 @@ fn builtin_pad_end(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome>
                 )
             })?;
             Ok(Outcome::normal(Value::String(pad_with(
-                "PAD_END", s, *n, pad_char,
-            )?)))
+                s,
+                (*n).max(0) as usize,
+                pad_char,
+                "end",
+            ))))
         }
         _ => Err(type_error(
             "PAD_END",
@@ -2979,13 +2889,8 @@ fn builtin_slice(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
 }
 
 /// `CONCAT(a, b) -> ARRAY`: 拼接两个 ARRAY,返回新 ARRAY。
-///
-/// ⚠ [SR-032 · 2026-12-07] **两个 `STRING` 实参不再被接受** —— 规范 §18.3
-///   明写「`CONCAT` 的成员签名是 `CONCAT(a, b) -> ARRAY`(**两数组连接**,§10.4)
-///   ——**不是**字符串拼接;字符串拼接走 `+`」⇒ `STRING` 实参属**类型错**
-///   ⇒ 报 `E0030`(复用既有码,零新增诊断码)。
-///   迁移写法:字符串拼接 `CONCAT(a, b)` → `+(a, b)`;数组连接 `CONCAT(a, b)`
-///   → **不变**。
+/// 同时接受 STRING+STRING,返回 codepoint ARRAY (与 CODEPOINTS 一致)。
+/// spec §10.1 row 7 允许字符串拼接形式,我们采取宽松路径。
 fn builtin_concat(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
     if args.len() != 2 {
         return Err(arity_error("CONCAT", args.len(), 2));
@@ -2996,38 +2901,17 @@ fn builtin_concat(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> 
         // (返回 `share()` 的同一个 cell,不是 `clone()`)。
         // ⚠ 借来的引用在这里就结束 —— 持有它时若去 `borrow_mut` 同一个 cell
         // 会撞 `RefCell` 的运行期借用检查。
-        //
-        // ⚠ [SR-008 · 2026-11-30] **类型闸门**:右操作数只放行
-        //   `Array` / `Cell` / `Null` 三个形态;其余形态**落到与未识别路径
-        //   逐字相同的类型错分支**。此前这一支对任何右操作数一律
-        //   `push(copy_array_element(other))`(把标量塞进数组)⇒
-        //   `CONCAT(acc, 5)` 在**识别命中**时得到 `[5]`,在**识别未命中**时
-        //   得到 `E0030: CONCAT: expected (ARRAY, ARRAY), got (array, integer)`
-        //   ⇒ 行为随「是否被识别成累加器」分叉 ⇒
-        //   违反 `ADR-0032` §1 判据①(规范 §10.1 row 7:`CONCAT(a,b)` 是
-        //   **两数组连接**)。
         (Value::Cell(c), _) => {
+            let mut v = c.borrow_mut();
             match &args[1] {
-                Value::Array(items) => {
-                    let items = wlwl_value::copy_array_elements(items);
-                    c.borrow_mut().extend(items);
-                }
+                Value::Array(items) => v.extend(wlwl_value::copy_array_elements(items)),
                 Value::Cell(other) => {
-                    // ⚠ 先拷出右 cell 的内容再 extend(见 `builtin_add` 的同款
-                    //   说明:持有左 cell 的可变借用时借右 cell,同一 cell 会 panic)。
-                    let items = wlwl_value::copy_array_elements(&other.borrow());
-                    c.borrow_mut().extend(items);
+                    let o = other.borrow();
+                    v.extend(wlwl_value::copy_array_elements(&o));
                 }
                 Value::Null => {}
                 other => {
-                    return Err(type_error(
-                        "CONCAT",
-                        format!(
-                            "expected (ARRAY, ARRAY), got ({}, {})",
-                            type_name(&args[0]),
-                            type_name(other),
-                        ),
-                    ));
+                    v.push(wlwl_value::copy_array_element(other));
                 }
             }
             Ok(Outcome::normal(Value::Cell(c.share())))
@@ -3039,13 +2923,16 @@ fn builtin_concat(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> 
             out.extend(wlwl_value::copy_array_elements(b));
             Ok(Outcome::normal(Value::Array(out)))
         }
-        // ⚠ [SR-032 · 2026-12-07] **(STRING, STRING) 这一支已被删除** ——
-        //   规范 §18.3 / §10.4:`CONCAT` 是**两数组连接**;字符串拼接走 `+`
-        //   ⇒ 两个 `STRING` 实参落到下面的兜底分支 ⇒ `E0030`。
+        (Value::String(a), Value::String(b)) => {
+            // [V-01] 计数点:展开 n + m 个码点 ⇒ 同样是 **n + m**。
+            let mut out = wlwl_value::string_codepoints(a);
+            out.extend(wlwl_value::string_codepoints(b));
+            Ok(Outcome::normal(Value::Array(out)))
+        }
         (other_a, other_b) => Err(type_error(
             "CONCAT",
             format!(
-                "expected (ARRAY, ARRAY), got ({}, {})",
+                "expected (ARRAY, ARRAY) or (STRING, STRING), got ({}, {})",
                 type_name(other_a),
                 type_name(other_b)
             ),
@@ -3091,13 +2978,6 @@ fn builtin_contains(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome
 
 /// `INDEX(arr, x) -> INTEGER / -1`: 找元素首次出现的 1-based index。
 /// 找不到返回 -1 (与 v0.2 历史兼容);spec §10.1 row 8 1-based 约定。
-///
-/// ⚠ [SR-032 · 2026-12-07] `STRING` 实参的坐标口径 = **码点**,不是字节 ——
-///   `String::find` 给的是**字节偏移** ⇒ 此前 `INDEX("héllo", "l")` 返回 4
-///   (字节),而其余字符串下标(`LEN` / `INDEX_GET` 的 `s[i]` / `SUB` /
-///   `PAD_*` / 标准库册 §6 的 `INDEX_OF`)全是**码点** ⇒ 同族两套语义。
-///   规范依据:语言核心册 §4.5「字符串接受整数索引,**按码点**返回单字符
-///   字符串」;标准库册 §6「**下标是码点不是字节**」⇒ 本条与全族对齐。
 fn builtin_index(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
     if args.len() != 2 {
         return Err(arity_error("INDEX", args.len(), 2));
@@ -3126,13 +3006,7 @@ fn builtin_index(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
                 }
             };
             match s.find(needle_str.as_str()) {
-                // ⚠ [SR-032] 字节偏移 → **码点**下标(1-based)。
-                //   `find` 返回的是**字符边界**上的字节偏移 ⇒ `s[..byte_off]`
-                //   切片安全;该前缀的码点数 = 码点坐标下的 0-based 下标。
-                Some(byte_off) => {
-                    let cp_index = s[..byte_off].chars().count() as i64 + 1;
-                    Ok(Outcome::normal(Value::Integer(cp_index)))
-                }
+                Some(i) => Ok(Outcome::normal(Value::Integer((i + 1) as i64))),
                 None => Ok(Outcome::normal(Value::Integer(-1))),
             }
         }
@@ -4177,8 +4051,7 @@ fn builtin_call_method(ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outco
 ///     for `GET_PROP` / `SET_PROP` (Step 9a-5). The first
 ///     member whose key is `"init"` becomes the constructor
 ///     closure; arity for that closure is checked at `NEW`
-///     time (E0050, spec §13.1 — 元数不符是 `E0050`;`E0051` 是
-///     CALL_METHOD 的会话类型违例,与 `NEW` 无关)。
+///     time (E0051).
 ///
 /// Step 9a-2 only ships the constructor + parent-chain cycle
 /// check + member-to-init classification. The `THIS` builtin
@@ -4335,17 +4208,7 @@ fn builtin_class(ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
                     // are responsible for their own invariants).
                     init = Some(value.clone());
                 }
-                // ⚠ [SR-045 · 2026-12-08] **同名成员折叠**（后者覆盖前者）：
-                //   依据 §3.2 的重绑定语义 + §13.2「重复 `init` 由后者覆盖」。
-                //   此前**每条**成员都 push 进 `members` ⇒ 同名成员**两份都在**
-                //   ⇒ `CALL_METHOD` / `GET_PROP` 的线性 `find` 命中的是**前者**，
-                //   而 `NEW` 用的是 `init` 变量（**后者**）⇒ 同一条目在两条路径
-                //   生效的是**不同成员**。⇒ 折叠：已有同名 ⇒ 原地覆盖。
-                let key_value = Value::String(key);
-                match members.iter_mut().find(|(k, _)| *k == key_value) {
-                    Some(slot) => slot.1 = value,
-                    None => members.push((key_value, value)),
-                }
+                members.push((Value::String(key), value));
             }
             other => {
                 return Err(type_error(
@@ -4379,7 +4242,7 @@ fn builtin_class(ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
 ///   * `args...`: forwarded to `cls.init` after `self`. Arity
 ///     is checked against `cls.init.params.len()` (which
 ///     includes the implicit `self` first parameter); mismatch
-///     raises E0050 (spec §13.1). When `cls.init` is `None`, `NEW` returns
+///     raises E0051. When `cls.init` is `None`, `NEW` returns
 ///     a fresh instance without invoking any constructor — this
 ///     matches the spec §13 "no init = empty instance" rule
 ///     and is what enables `class-with-only-static-members`
@@ -4540,22 +4403,30 @@ fn builtin_new(ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
 /// closure. Outside a method body the field is `None` and
 /// `THIS` raises E0032 ("THIS used outside a method body").
 ///
-/// Linear semantics (spec §15.2): the first `THIS()` call
+/// Linear semantics (v0.9 minimal): the first `THIS()` call
 /// inside a method body succeeds and atomically flips
 /// `instance.this_token.moved` from `false` to `true`. Any
-/// subsequent `THIS()` call **within the same method
-/// invocation** observes `moved == true` and raises `E0032`
-/// ("linear value used after move"). When the body returns,
-/// the next method invocation on the same instance starts
-/// fresh.
+/// subsequent `THIS()` call within the same body observes
+/// `moved == true` and raises E0095 ("linear value used
+/// after move"). When the body returns, the next method
+/// invocation on the same instance starts fresh (the token
+/// belongs to the instance, not the body — a fresh method
+/// call resets the consumed flag by recreating the token, or
+/// simply by reading `moved` without flipping).
 ///
-/// ⚠ [SR-046 · 2026-12-06] 本段原注释写的是「`moved` 按实例持久、跨方法调用
-/// 不重置,每方法体重置留给 9a-5」—— 与实现**相反**:`call_value_with_receiver`
-/// (本文件 `this_token_frame` 一段)在**进入**方法体时把 `moved` 置 `false`、
-/// **返回**时还原成 `prev_moved` ⇒ 消费记号的粒度是**一次方法调用**,不是实例。
-/// 规范 §15.2 同款:「**同一次方法调用内**的再次求值 → `E0032`」。
-/// `E0095` / `E0096` 是 `wlwl-error` 里的**保留码**,运行期不发射(见
-/// `wlwl-error/src/lib.rs` 的 `E0095` 行注释);本文件此前的 `E0095` 措辞已订正。
+/// Implementation note: the "reset on body return" semantics
+/// are NOT achieved by clearing `moved` at body exit (that
+/// would let two `THIS` calls in *different* method bodies
+/// silently work, hiding a real bug). Instead the runtime
+/// semantics are: `moved` is *per-instance* and persists
+/// across method calls on the same instance, so two methods
+/// each calling `THIS` once will trip E0095 on the second
+/// method. That's the strict linear interpretation; the
+/// user-friendly "one per method body" semantics require
+/// resetting the token per body, which lands in 9a-5 (where
+/// `call_value_with_receiver` already saves + restores the
+/// previous `current_method_instance` — extending that to
+/// also reset `moved` per body is a small change there).
 fn builtin_this(ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
     use wlwl_ast::Span as AstSpan;
     let diag_span = ev.current_span.clone().unwrap_or_else(AstSpan::dummy);
@@ -6125,6 +5996,20 @@ fn channel_send_yield(
     }
 }
 
+/// Helper: re-enqueue any task that was woken by the most recent
+/// channel state change (SEND freed a recv slot, RECV freed a send
+/// slot, CLOSE woke all parked recvs). The caller invokes this after
+/// a successful send / recv / close so the woken task gets another
+/// turn in the scheduler loop.
+fn channel_reenqueue_woken(
+    ev: &mut Evaluator,
+    woken: impl IntoIterator<Item = crate::runtime::TaskId>,
+) {
+    for tid in woken {
+        ev.scheduler.enqueue(tid);
+    }
+}
+
 /// [v0.7 Phase D-C / v0.9 Step 4] `CHANNEL_SEND(ch, v)` — push `v`
 /// onto the channel buffer (or hand off directly to a parked
 /// receiver on a sync channel). When the buffer is full the calling
@@ -6275,15 +6160,6 @@ fn channel_rendezvous_stall_message(
         sender.0, receiver.0
     )
 }
-
-// ─────────────────────────────────────────────────────────────────────
-// [SR-014] 取消扫描的**调用点**（并发册 §17.8「每轮调度前扫描待取消标记」）
-// ─────────────────────────────────────────────────────────────────────
-//
-// ⚠ 扫描器的**实现**在 runtime 侧（`Scheduler::scan_pending_cancellations`，
-//   §17.8 + 附录 H.4.3：把「已置 `cancel_requested` 且未终态且正停泊」的任务
-//   **转成终态**、**清空它的等待登记**、`wake_dependents`）。
-// ⇒ 本文件（求值侧）只负责**在每轮调度前调用它**，以及**复查**被取消的目标。
 
 /// [项目扩展 / G-13] 截止时间到点时的**超时值**。
 ///
@@ -6475,13 +6351,8 @@ fn builtin_channel_try_send(ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<
     let (_, slot) = resolve_channel_handle(ev, &args[0], &diag_span, "CHANNEL_TRY_SEND")?;
     match ev.scheduler.channels[slot].try_send(value) {
         TryResult::Ok(()) => {
-            // [SR-003] Wake the popped peer via `wake_channel_op_waiter`
-            // (Suspended → Pending + enqueue), same as CHANNEL_SEND's
-            // success arm. A bare `enqueue` leaves the task Suspended
-            // and `begin_run` refuses to run it ([X-24] trap).
-            if let Some(tid) = ev.scheduler.channels[slot].pop_receiver_waiter() {
-                ev.scheduler.wake_channel_op_waiter(tid);
-            }
+            let woken = ev.scheduler.channels[slot].pop_receiver_waiter();
+            channel_reenqueue_woken(ev, woken);
             Ok(Outcome::normal(Value::Boolean(true)))
         }
         TryResult::Closed => Err(ev.diag(
@@ -6515,13 +6386,8 @@ fn builtin_channel_try_recv(ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<
     let (_, slot) = resolve_channel_handle(ev, &args[0], &diag_span, "CHANNEL_TRY_RECV")?;
     match ev.scheduler.channels[slot].try_recv() {
         TryResult::Ok(v) => {
-            // [SR-003] Wake the popped peer via `wake_channel_op_waiter`
-            // (Suspended → Pending + enqueue), same as CHANNEL_RECV's
-            // success arm. A bare `enqueue` leaves the task Suspended
-            // and `begin_run` refuses to run it ([X-24] trap).
-            if let Some(tid) = ev.scheduler.channels[slot].pop_sender_waiter() {
-                ev.scheduler.wake_channel_op_waiter(tid);
-            }
+            let woken = ev.scheduler.channels[slot].pop_sender_waiter();
+            channel_reenqueue_woken(ev, woken);
             Ok(Outcome::normal(v))
         }
         TryResult::Closed => {
@@ -6696,8 +6562,7 @@ fn resolve_builtin(name: &str) -> Option<BuiltinFn> {
         // currently-active method receiver (set by
         // `call_value_with_receiver`) and atomically marks its
         // `this_token.moved = true`. The second `THIS()` call
-        // within the same method invocation raises E0032
-        // (E0095 is a reserved code, never emitted); calling
+        // within the same method body raises E0095; calling
         // `THIS` outside a method body raises E0032.
         "THIS" => Some(builtin_this),
         "MODULE_REF" => Some(builtin_module_ref),
@@ -6899,9 +6764,7 @@ fn is_err_consumer(name: &str) -> bool {
 // ⚠ **`ERR_CONSUMER_REGISTRY` 不是这张表** —— 前者回答「哪些构造**不**触发
 // §8.2 的透明传播」,后者回答「哪些构造**取走**载荷」。两者不是同一件事:
 //
-//   * `IF` / `&&` / `||` 在注册表里,但**都不是**取走型;
-//   * `==` / `!=` **不在**注册表里（它们按 §9.2 **必须**透传 `ERR`）——
-//     即便如此,它们**也不是**取走型;
+//   * `==` / `!=` / `IF` / `&&` / `||` 在注册表里,但**都不是**取走型;
 //   * `TYPE` / `BOOL` 在注册表里,却是**观察型**。
 //
 // 规范 §8.6.1 的两分法 + §8.6.3 的「特判」合成下面两张表。
@@ -7038,28 +6901,6 @@ fn distribute_unconsumed(parent: &[Value], sub_values: &[&Value]) -> Vec<Unconsu
         out.push(mine);
     }
     out
-}
-
-/// [SR-011 · 2026-11-30] 父集合里**没被分发出去**的那部分(残余)。
-///
-/// [`distribute_unconsumed`] 只**挑**走它分发的那些(按内容从父集合的副本里
-/// 移除),**父集合本身不动** ⇒ 需要单独算「剩下的那些」。
-///
-/// ⚠ 典型场景:`MATCH` 的命中臂**没有绑定**(通配符不建立绑定)⇒ 没有任何
-///   子值携带那个 `ERR` ⇒ 它**没被分发** ⇒ 它得有去处:转给本构造的**结果
-///   值**(§8.6.3「读入其它任何位置 → 由接收方承担」)⇒ 否则它在到达丢弃点
-///   之前就没了 ⇒ `E0103` 漏报。
-///
-/// ⚠ 口径与 [`distribute_unconsumed`] **逐字相同**(按内容相等、多重集差集):
-///   `taken` 里有几个就扣几个。
-fn unconsumed_remainder(parent: &[Value], taken: &[Value]) -> UnconsumedErrs {
-    let mut pool: Vec<Value> = parent.to_vec();
-    for t in taken {
-        if let Some(pos) = pool.iter().position(|p| *p == *t) {
-            pool.remove(pos);
-        }
-    }
-    pool
 }
 
 // ── Operator implementations (v0.3 §9) ─────────────────────────────
@@ -7258,34 +7099,13 @@ fn builtin_add(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
     // [v0.11.3 M7 / ADR-0032 D1 / PLAN S3] 累加器就地追加:左操作数是 cell
     // ⇒ `borrow_mut().extend(..)` 后返回**同一个** cell(`share()`,不是
     // `clone()` —— 后者会把整个数组深拷一遍,优化归零且比现在更慢)。
-    //
-    // ⚠ [SR-008 · 2026-11-30] **类型闸门**:右操作数**非 Array / Cell 时
-    //   落到下面的既有类型错分支** —— 此前这一支对任何右操作数一律
-    //   `push(copy_array_element(b))`(把标量塞进数组),于是
-    //   `+(acc, 5)` 在**识别命中**时得到 `[5]`,在**识别未命中**时得到
-    //   `E0030: +: cannot add array and integer` ⇒ 行为随「是否被识别成
-    //   累加器」分叉 ⇒ 违反 `ADR-0032` §1 判据①「识别成功时输出与不识别时
-    //   **逐字节相同**」。
-    //   ⇒ 闸门放行的两个形态(`Array` / `Cell`)与未识别路径的
-    //     `(Array, Array)` 语义**逐字相同**;其余形态走**同一条**类型错
-    //     分支(`type_name(Cell) == "array"` ⇒ 诊断文案也逐字相同)。
     if let Value::Cell(c) = a {
-        match b {
-            Value::Array(a2) => {
-                c.borrow_mut().extend(wlwl_value::copy_array_elements(a2));
-                return Ok(Outcome::normal(Value::Cell(c.share())));
-            }
-            Value::Cell(other) => {
-                // ⚠ 先把右 cell 的内容拷出来再 extend —— 持有左 cell 的可变
-                //   借用时去借右 cell,两者是**同一个** cell 时会撞 `RefCell`
-                //   的运行期借用检查(panic)。
-                let items = wlwl_value::copy_array_elements(&other.borrow());
-                c.borrow_mut().extend(items);
-                return Ok(Outcome::normal(Value::Cell(c.share())));
-            }
-            // ⚠ 非 Array / Cell ⇒ **不 return** ⇒ 落到下面的类型错分支。
-            _ => {}
+        if let Value::Array(a2) = b {
+            c.borrow_mut().extend(wlwl_value::copy_array_elements(a2));
+        } else {
+            c.borrow_mut().push(wlwl_value::copy_array_element(b));
         }
+        return Ok(Outcome::normal(Value::Cell(c.share())));
     }
     if let (Value::Array(a1), Value::Array(a2)) = (a, b) {
         // [V-01] 计数点:拷贝 n + m 个元素。
@@ -7401,15 +7221,6 @@ fn builtin_div(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
                 "division by zero".into(),
             ));
         }
-        // [SR-002] i64::MIN / -1 would panic (overflow, not truncation);
-        // report E0035 with the same wording family as `+` / `-` / `*`.
-        if *i1 == i64::MIN && *i2 == -1 {
-            return Err(builtin_error(
-                ErrorCode::E0035,
-                "/",
-                format!("integer overflow in `/`: {} / {} exceeds i64 range", i1, i2),
-            ));
-        }
         // Rust's i64 `/` already does truncation toward zero
         // (matches spec §9.5 row 1: `/(7, 2) = 3`, `/(-7, 2) = -3`).
         return Ok(Outcome::normal(Value::Integer(i1 / i2)));
@@ -7449,15 +7260,6 @@ fn builtin_mod(_ev: &mut Evaluator, args: Vec<Value>) -> WlwlResult<Outcome> {
                 ErrorCode::E1003,
                 "%",
                 "modulo by zero".into(),
-            ));
-        }
-        // [SR-002] i64::MIN % -1 would panic (overflow); report E0035
-        // with the same wording family as `+` / `-` / `*`.
-        if *i1 == i64::MIN && *i2 == -1 {
-            return Err(builtin_error(
-                ErrorCode::E0035,
-                "%",
-                format!("integer overflow in `%`: {} % {} exceeds i64 range", i1, i2),
             ));
         }
         // Rust's i64 `%` implements `a - (a / b) * b` with sign
@@ -9570,43 +9372,17 @@ impl Evaluator {
         }
     }
 
-    /// Evaluate a module file's top level. Like `eval`, but the **signal
-    /// 裁决口径必须与程序顶层逐字一致**(§6.4 / §8.5)。
-    ///
-    /// ⚠ [SR-035 · 2026-12-07] 此前这一条把 `Signal::Return(_)` 与
-    ///   `Signal::None` 合并成 `Ok(())` ⇒ **模块顶层的 `RETURN` 被静默吞掉**
-    ///   (模块加载成功、返回值丢弃、`RETURN` 之后的语句不再执行)。
-    ///   同一形态走**程序顶层**(`eval`)会报诊断 ⇒ **同族两套语义**。
-    ///   现在的口径 = **逐字镜像 `eval`**:
-    ///   - `RETURN <ERR 载荷>` ⇒ `E0102`(§8.5 顶层逃逸)—— 程序顶层同形态
-    ///     **先**判载荷再判信号,模块路径照抄同一优先级;
-    ///   - `RETURN <其它值>` ⇒ `E0014`(§6.4「RETURN 用在函数之外」)。
-    ///
-    ///   ⚠ 旧注释声称「模块顶层返回 ERR 是**可以的**,`IMPORT` 站点会看到
-    ///     这个 ERR 并按 §12.6 透明传播」—— **与实现事实不符**:本函数返回
-    ///     `WlwlResult<()>`,`Signal::Return` 里装的载荷**在此被丢弃**,
-    ///     `IMPORT` 站点**看不到**任何东西 ⇒ 那条「传播」从未发生。
+    /// Like `eval`, but suppresses the top-level `Return(Err(_)) → E0102`
+    /// promotion. Used when evaluating a module file, where returning an
+    /// ERR at the top is fine — the caller (an `IMPORT` site) will
+    /// see the ERR and §12.6 will propagate it transparently.
     fn eval_module(&mut self, expr: &Expr) -> WlwlResult<()> {
         let outcome = self.eval_top_level(expr)?;
         // [v1.0 spec §8.6.2 第 3 项] 模块顶层是一个作用域(§3.2)⇒ 作用域
         // 结束时仍有绑定持有未消费 `ERR` ⇒ 丢弃点。
         self.check_global_scope_end(expr.span())?;
         match outcome.signal {
-            Signal::None => Ok(()),
-            // ⚠ [SR-035] 与 `eval` 的 `Signal::Return(Value::Err(payload))`
-            //   那一支**逐字同款**(同码 `E0102`、同措辞、同优先级)。
-            Signal::Return(Value::Err(payload)) => Err(self.diag(
-                ErrorCode::E0102,
-                format!("unhandled ERR escaped to top level: {}", payload.display()),
-                expr.span().clone(),
-            )),
-            // ⚠ [SR-035] 与 `eval` 的 `Signal::Return(_)` 那一支**逐字同款**
-            //   (同码 `E0014`、同措辞)⇒ 模块顶层不再静默加载成功。
-            Signal::Return(_) => Err(self.diag(
-                ErrorCode::E0014,
-                "RETURN used outside a function".to_string(),
-                expr.span().clone(),
-            )),
+            Signal::None | Signal::Return(_) => Ok(()),
             Signal::Break | Signal::Continue => Err(self.diag(
                 ErrorCode::E0014,
                 "BREAK or CONTINUE used outside a loop".to_string(),
@@ -9942,26 +9718,6 @@ impl Evaluator {
                 if o.signal != Signal::None {
                     return Ok(o);
                 }
-                // ⚠ [SR-037 · 2026-12-07] 规范 §8.4 明写「`PANIC(msg)`,`msg`
-                //   **必须**是字符串或字典」⇒ 实参类型错 = `E0030`。
-                //   此前**不校验** ⇒ `PANIC(42)` / `PANIC(TRUE)` / `PANIC([1,2])`
-                //   也报 `E0100`(把类型错伪装成「用户主动 panic」)⇒ 与同族
-                //   `ERR(e)`(§8.1)**已有**的 `E0030` 校验**两套语义**。
-                //   ⚠ **复用既有码 `E0030`**(零新增诊断码),校验形态与
-                //   `Expr::Err` 那一支**逐字同款**(同码、同措辞、同位置)。
-                match &o.value {
-                    Value::String(_) | Value::Dict(_) => {}
-                    other => {
-                        return Err(self.diag(
-                            ErrorCode::E0030,
-                            format!(
-                                "PANIC message must be STRING or DICT, got {}",
-                                type_name(other)
-                            ),
-                            expr.span().clone(),
-                        ));
-                    }
-                }
                 // PANIC: an unrecoverable error. Emit E0100 with the panic
                 // message as the diagnostic message.
                 let msg = o.value.display();
@@ -10185,29 +9941,17 @@ impl Evaluator {
         // matches the spec's design choice (C-1): failure conditions
         // route to error handling, not the success branch.
         let take_then = !matches!(&c.value, Value::Err(_)) && is_truthy(&c.value);
-        // ⚠ [SR-011 · 2026-11-30] 条件位按 `Transfer` 读 ⇒ 令牌**离开源绑定**
-        //   ⇒ 它必须随本构造的**结果值**继续(§8.6.3「读入其它任何位置 →
-        //   由接收方承担」)⇒ 否则它在**到达丢弃点之前**就丢了 ⇒ `E0103` 漏报
-        //   (缺陷形态:`LET(a, [ERR("x")]); IF(a, 0);` 一条 `E0103` 都不报)。
-        let mut branch = if take_then {
-            self.eval_expr(then_branch)?
+        if take_then {
+            self.eval_expr(then_branch)
         } else if let Some(e) = else_branch {
-            self.eval_expr(e)?
+            self.eval_expr(e)
         } else if matches!(&c.value, Value::Err(_)) {
             // No else branch + ERR condition → propagate (§8.5 escape
             // surfaces as E0102 at the top level).
-            return Ok(c);
+            Ok(c)
         } else {
-            Outcome::normal(Value::Null)
-        };
-        // ⚠ 条件位的令牌**并回结果值**(`union_unconsumed` 只做并集,不覆盖)。
-        //   ⚠ 有 else 臂时条件位走 `Observe` ⇒ 令牌**留在源绑定** ⇒ 此处并回
-        //     的是空集(不会重复报告)。
-        //   ⚠ **就地改 `branch` 而不是另造一个 `Outcome`** —— 另造会**丢掉
-        //     `Signal`**(`Outcome::with_unconsumed` 的 signal 恒为 `None`)
-        //     ⇒ `BREAK()` / `CONTINUE()` / `RETURN` 会被吞掉 ⇒ 循环退不出来。
-        branch.unconsumed = union_unconsumed(&c.unconsumed, &branch.unconsumed);
-        Ok(branch)
+            Ok(Outcome::normal(Value::Null))
+        }
     }
 
     /// v0.6 §4.3 + §8.3: short-circuit `&&` / `||`.
@@ -10261,13 +10005,7 @@ impl Evaluator {
             _ => unreachable!(),
         };
         if decide {
-            // ⚠ [SR-011 · 2026-11-30] 左操作数的令牌**并回结果值** —— 短路
-            //   只意味着「右操作数没被求值」,**不**意味着左操作数读出来的
-            //   令牌可以被丢掉(§8.6.3)。
-            return Ok(Outcome::with_unconsumed(
-                Value::Boolean(name == "||"),
-                left_o.unconsumed,
-            ));
+            return Ok(Outcome::normal(Value::Boolean(name == "||")));
         }
         let right_o = self.eval_in_mode(&args[1], ReadMode::Transfer)?;
         if right_o.signal != Signal::None {
@@ -10277,43 +10015,10 @@ impl Evaluator {
         if let Value::Err(_) = &right_o.value {
             return Ok(right_o);
         }
-        // ⚠ [SR-011] 右操作数的令牌同样并回结果值。
-        Ok(Outcome::with_unconsumed(
-            Value::Boolean(is_truthy(&right_o.value)),
-            union_unconsumed(&left_o.unconsumed, &right_o.unconsumed),
-        ))
+        Ok(Outcome::normal(Value::Boolean(is_truthy(&right_o.value))))
     }
 
     fn eval_while(&mut self, cond: &Expr, body: &Expr) -> WlwlResult<Outcome> {
-        // ⚠ [SR-015 · 2026-11-30] **`WHILE` 条件为 `ERR` ⇒ 终止循环并传播**。
-        //
-        // ## 规范依据(逐字)
-        //
-        // * §8.3 消费者注册表:`IF` / `&&` / `||` / `BOOL` / `IS_ERR` … **在表
-        //   里**;`WHILE` **不在表里** ⇒ `WHILE` **不是** `ERR` 消费者 ⇒
-        //   条件位的 `ERR` **不被消费**。
-        // * §8.2 透明传播:「**未显式处理的错误沿调用链上浮,直到被消费者处理
-        //   或逃逸到顶层(§8.5)**」⇒ 没有消费者接住它 ⇒ 它必须**逃逸**。
-        // * §6.2 WHILE:「条件为真时反复求值体。`WHILE` 表达式的值是 `NULL`。
-        //   **体产生的 `ERR` 终止循环并传播**。」⇒ 「终止循环并传播」是本构造
-        //   对 `ERR` 的**既定**处置口径。
-        // * §8.6.3 条件位:「**条件位**是「其它位置」的一种」⇒ `WHILE` 的
-        //   条件位按「其它位置」处理 ⇒ 未消费状态**转给该构造的结果值**。
-        //
-        // ## 为什么必须改(缺陷形态)
-        //
-        // `is_truthy` 把 `Err` 判为**真**(§2.3:假值恰为八个,`ERR` 不在其中)
-        // ⇒ 条件恒真 ⇒ **死循环**,程序永不退出(实测 timeout 124)。
-        // ⇒ 这不是「跑得慢」,是**挂死** —— 任何读到 `ERR` 的 `WHILE` 条件都
-        //   会把整个进程钉死。
-        //
-        // ## 最终语义
-        //
-        // 条件求值得到 `ERR` ⇒ **终止循环**并把该 `ERR` 作为 `WHILE` 的
-        // **结果值**传播出去 —— 与 `IF` **无** else 臂时的处理**逐字同款**
-        // (`eval_if` 的 `Ok(c)` 分支)⇒ 顶层表现 = §8.5 顶层逃逸 = `E0102`,
-        // rc=1。未消费集合按 §8.6.3 随该结果值一起传下去。
-        //
         // [v0.11.3 M7 / ADR-0032 D3 / PLAN S2] 累加器识别。
         //
         // ⚠ **本步只识别并计数,不改变任何行为** —— 包装成 `Cell` 与三个内建的
@@ -10485,25 +10190,10 @@ impl Evaluator {
     }
 
     fn eval_while_inner(&mut self, cond: &Expr, body: &Expr) -> WlwlResult<Outcome> {
-        // ⚠ [SR-011 · 2026-11-30] 条件位读出来的**未消费令牌**必须随本构造的
-        //   结果值继续(§8.6.3「读入其它任何位置 → 由接收方承担」)⇒ 此前它在
-        //   这里被直接丢掉 ⇒ `E0103` 漏报(缺陷形态:
-        //   `LET(a, [ERR("x")]); WHILE(<(LEN(a), 0), 0);` 一条都不报)。
-        //   ⚠ 循环会**反复**求值条件 ⇒ 每轮读到的令牌都要**并**进来
-        //     (第一轮就把源绑定的令牌取走了,后面的轮次读到的是空集)。
-        let mut cond_tokens: UnconsumedErrs = Vec::new();
         loop {
             let c = self.eval_expr(cond)?;
             if c.signal != Signal::None {
                 return Ok(c);
-            }
-            cond_tokens = union_unconsumed(&cond_tokens, &c.unconsumed);
-            // ⚠ [SR-015 · 2026-11-30] 条件求值得到 `ERR` ⇒ **终止循环**并把
-            //   该 `ERR` 传播出去(详见上面 `eval_while` 的注释)。
-            if let Value::Err(_) = &c.value {
-                // 顶层表现与 `IF` 无 else 臂时**同款**:循环的结果值就是那个
-                // `ERR` ⇒ §8.5 顶层逃逸 ⇒ `E0102`,rc=1。
-                return Ok(Outcome::with_unconsumed(c.value.clone(), cond_tokens));
             }
             if !is_truthy(&c.value) {
                 break;
@@ -10525,12 +10215,7 @@ impl Evaluator {
                     // —— 程序不报任何诊断却跳过了错误处理,所以必须在这里
                     // 把 `ERR` 提升成循环的结果原样往外传。
                     if let Value::Err(_) = &o.value {
-                        // ⚠ [SR-011] 体产出 `ERR` 时,条件位读出来的令牌也
-                        //   得有去处 ⇒ 一并挂到循环的结果值上。
-                        return Ok(Outcome::with_unconsumed(
-                            o.value.clone(),
-                            union_unconsumed(&cond_tokens, &o.unconsumed),
-                        ));
+                        return Ok(o);
                     }
                     continue;
                 }
@@ -10547,45 +10232,17 @@ impl Evaluator {
                 Signal::Yield(_) => return Ok(o),
             }
         }
-        // §6.2:`WHILE` 表达式的值是 `NULL` ⇒ 条件位的令牌挂在这个结果值上。
-        Ok(Outcome::with_unconsumed(Value::Null, cond_tokens))
+        Ok(Outcome::normal(Value::Null))
     }
 
-    /// [SR-011 · 2026-11-30] `FOR` 的**迭代源**读出来的未消费令牌必须随本
-    /// 构造的**结果值**继续(§6.3 + §8.6.3「读入其它任何位置 → 由接收方
-    /// 承担」)⇒ 此前它在 [`eval_for_inner`] 里被直接丢掉 ⇒ 它在**到达丢弃点
-    /// 之前**就没了 ⇒ `E0103` 漏报(缺陷形态:
-    /// `LET(a, [ERR("x")]); FOR(x, a, 0);` 一条都不报)。
-    ///
-    /// ⚠ **拆成两层**是为了让**所有**出口(正常结束 / `BREAK` / 体产出 `ERR`
-    ///   / `RETURN` / `YIELD`)都**统一**带上那份令牌 —— 在内层逐个出口补
-    ///   的话,漏一个就是一个新的漏报口子。
     fn eval_for(&mut self, var: &str, iter_expr: &Expr, body: &Expr) -> WlwlResult<Outcome> {
         let iter_val = self.eval_expr(iter_expr)?;
         if iter_val.signal != Signal::None {
             return Ok(iter_val);
         }
-        let Outcome {
-            value: iter_value,
-            signal: _,
-            unconsumed: iter_tokens,
-        } = iter_val;
-        let out = self.eval_for_inner(var, iter_value, iter_expr.span(), body);
-        let mut o = out?;
-        o.unconsumed = union_unconsumed(&iter_tokens, &o.unconsumed);
-        Ok(o)
-    }
-
-    fn eval_for_inner(
-        &mut self,
-        var: &str,
-        iter_value: Value,
-        iter_span: &Span,
-        body: &Expr,
-    ) -> WlwlResult<Outcome> {
         // Bind the loop variable in a fresh scope.
         self.env.push_scope();
-        let outcome = match iter_value {
+        let outcome = match iter_val.value {
             Value::Array(items) => {
                 for item in items {
                     self.env.set_local(var, item);
@@ -10723,7 +10380,7 @@ impl Evaluator {
                         "FOR expects an iterable (array/dict/string), got {}",
                         type_name(&other)
                     ),
-                    iter_span.clone(),
+                    iter_expr.span().clone(),
                 ));
             }
         };
@@ -10775,15 +10432,6 @@ impl Evaluator {
         }
         let Expr::Var(n, _) = arg else { return None };
         if !self.acc_active.iter().any(|a| a == n) {
-            return None;
-        }
-        // ⚠ [SR-009 · 2026-11-30] **防御性对齐**:名字被用户绑定**遮蔽**时
-        //   不能用共享通道 —— 那时拿到 cell 的不是内建,而是用户的函数,
-        //   它可以把 cell 存到别处 ⇒ 累加器的原地改会被看到。正常路径给的
-        //   是**克隆**出来的 cell ⇒ 写时复制保证互不影响 ⇒ 语义安全
-        //   (只是优化失效,退化成今天的行为)。
-        //   ⇒ 与字典版 `acc_dict_share` 的同款检查**逐字同构**。
-        if self.env.get(callee).is_some() {
             return None;
         }
         match self.env.get(n) {
@@ -11859,11 +11507,21 @@ impl Evaluator {
             Some(re) => re,
             None => {
                 // First run: build [captured, caller, task_frame].
-                // [v1.0.4 §3.3 / SR-001 修复 2026-11-29] 此处同样**没有**
-                // E-CloCap 升级循环（与 `invoke_closure` 同口径移除）：
-                // 可变性建绑定时定、永不变 ⇒ 任务体里对不可变捕获的
-                // `SET` 与单任务闭包完全一致地报 `E0024`；跨任务不发明
-                // 新可见性规则。`LET MUT` 捕获照常共享（c7_let_mut 两例）。
+                // We also apply the same E-CloCap upgrade as
+                // `invoke_closure` (plan §5.5): every cell in the
+                // captured scopes becomes MUT so a `SET` against a
+                // captured `LET` binding from inside the task body
+                // (or any sibling that shares the same lexical LET)
+                // succeeds. The upgrade mutates the Cell (an
+                // Rc<RefCell<Binding>>) so the change is also visible
+                // from the parent's scope — exactly what
+                // `c7_child_set_on_captured_let_upgrades_like_single_task`
+                // relies on.
+                for scope in &captured_env.scopes {
+                    for cell in scope.values() {
+                        cell.borrow_mut().mutable = true;
+                    }
+                }
                 let mut ns: Vec<HashMap<String, Cell>> = captured_env.scopes.clone();
                 ns.extend(saved_caller_scopes.iter().cloned());
                 ns.push(HashMap::new()); // task_frame (persistent LETs)
@@ -11954,17 +11612,8 @@ impl Evaluator {
     /// Drain the run queue (plan §5.1.1 `run_until_idle`).
     fn scheduler_run_until_idle(&mut self, span: &Span) -> WlwlResult<()> {
         loop {
-            // [SR-014] §17.8「**每轮调度前**扫描待取消标记」——
-            //   挂起中的任务被 `TASK_CANCEL` 后只有标志、没有观察者 ⇒
-            //   扫描把它转成终态（清等待登记 + `wake_dependents`）。
-            self.scheduler.scan_pending_cancellations();
             while let Some(id) = self.scheduler.take_next() {
                 self.run_one_task(id, span)?;
-            }
-            // [SR-014] 排干期间可能有任务发起 `TASK_CANCEL` ⇒ 本轮收尾再扫
-            //   一次（否则「排干 ⇒ 直接退出循环」这条路径上看不见它）。
-            if !self.scheduler.scan_pending_cancellations().is_empty() {
-                continue;
             }
             // [v0.12.0] ⓪ **先**处理两类「到点」——它们与「等什么」无关:
             //   * **截止时间**到期 ⇒ 等待**失败** ⇒ 置 `timed_out`;
@@ -11995,18 +11644,6 @@ impl Evaluator {
                 //   连接）—— 这里退出就会把挂起的任务丢下。
                 //   ⇒ 继续等（就绪事件一到就醒）。
                 self.pump_socket_readiness(50);
-                // [SR-015 / ③] **就绪泵的出口** —— 作用域退出这一格必须**有出口**：
-                //   一个「无截止时间」的 socket 等待会把整个程序**永久挂住**
-                //   （§17.1 的「子任务寿命不超过词法 `SCOPE`」要求它**收尾**）。
-                //   ⚠ 判据是**状态**不是墙钟：`readiness_pump_is_stalled()`
-                //   （runtime 侧）判「此刻没有任何可推进的事件」—— 没有人在等、
-                //   运行队列空、没有可运行任务、就绪集合里没有属于本调度器的
-                //   事件 ⇒ 此刻**等下去也不会有任何变化** ⇒ 让作用域退出继续走
-                //   既有的强制清理路径（`force_cancel_scope_children` ⇒ X-24 的
-                //   兜底半）⇒ 程序**能退出**。
-                if self.scheduler.readiness_pump_is_stalled() {
-                    break;
-                }
                 continue;
             }
             // [项目扩展 / B-5] 有任务挂在**异步出站操作**上 ⇒ 等它完成
@@ -12023,11 +11660,6 @@ impl Evaluator {
                 // ⚠ 但异步出站等待是**无限期**的 ⇒ 这里退出就会把挂起的任务丢下。
                 //   ⇒ 继续等（就绪事件一到就醒）。
                 self.pump_async_readiness(50);
-                // [SR-015 / ③] 同上：就绪泵的**出口**（否则一个「无截止时间」的
-                //   异步出站等待会把程序永久挂住）。
-                if self.scheduler.readiness_pump_is_stalled() {
-                    break;
-                }
                 continue;
             }
             break;
@@ -12173,32 +11805,11 @@ impl Evaluator {
             return Ok(());
         }
         loop {
-            // [SR-014] §17.8「**每轮调度前**扫描待取消标记」——
-            //   挂起中的任务被 `TASK_CANCEL` 后**只有标志**、没有观察者 ⇒
-            //   此前它永远等不到被唤醒 ⇒ 这里落到下面报 E0053（规范要的是
-            //   `ERR(kind="Cancelled", task, reason)`）。
-            //   ⇒ 每轮开跑前扫一次：被取消的任务**先**转终态 ⇒ 不会再被运行。
-            let cancelled = self.scheduler.scan_pending_cancellations();
-            if !cancelled.is_empty() && self.scheduler.is_terminal(id) {
-                // 目标本身被扫描置为 `Cancelled` ⇒ 交给 `builtin_await` 的
-                // `Awaited::Cancelled` 分支产出 `ERR(kind="Cancelled")`（复用
-                // 既有的那条产出路径，不另造形状）。
-                return Ok(());
-            }
             while let Some(tid) = self.scheduler.take_next() {
                 self.run_one_task(tid, span)?;
                 if self.scheduler.is_terminal(id) {
                     return Ok(());
                 }
-            }
-            // [SR-014] 排干期间可能有任务发起 `TASK_CANCEL` ⇒ **本轮收尾**再
-            //   扫一次（否则「排干 ⇒ 直接 break」这一条路径上看不见刚发起的
-            //   取消 ⇒ 又落回 E0053）。
-            if !self.scheduler.scan_pending_cancellations().is_empty() {
-                if self.scheduler.is_terminal(id) {
-                    return Ok(());
-                }
-                continue;
             }
             // ⓪ **先**处理两类「到点」——它们与「等什么」无关：
             //   * 截止时间到期（G-13）⇒ 等待**失败** ⇒ 置 `timed_out`；
@@ -12211,29 +11822,19 @@ impl Evaluator {
             if !expired.is_empty() || !woke.is_empty() {
                 continue;
             }
-            // [SR-016] **全局**口径 —— 与排干循环（`scheduler_run_until_idle`）
-            // **同口径**：只要**还有任何一个** socket 等待方 ⇒ 「等 I/O 就绪」⇒
-            // **不是**死锁 ⇒ 继续等（别落到下面的 E0053 / E0065 死锁检测）。
-            //
-            // ⚠ 修复前这里只看**目标自身**（`task_parked_on_socket(id)`）⇒
-            //   「目标停在通道上、兄弟停在 socket 上」的**服务器常态**会**过早
-            //   放弃** ⇒ 误报 E0053 / E0065。
-            //   规范 §17.1 的 E0053 前提是「目标任务阻塞在通道操作上**且无对端
-            //   可唤醒**」；socket 等待方**可被唤醒**（客户端连上即醒）⇒ 不满足
-            //   那个前提 ⇒ 那个形态里 E0053 是**误报**。
-            //
-            // ⚠ 与排干循环同款：**socket 等待没有截止时间**（服务端的 accept
-            //   循环就在等下一个连接）⇒ 这一支是「等 I/O」而不是「死等」——
-            //   每轮循环都会重新排干运行队列（**别的任务照常跑**）并重新
-            //   pump 就绪队列 ⇒ 就绪事件一到就醒。
-            if self.scheduler.socket_waiter_count() > 0 {
+            // [项目扩展 / G-02] 目标挂在 socket 上 ⇒ **等 I/O 就绪**，不是死锁。
+            // （服务端的 accept 任务就挂在这里：它要一直等下一个连接。）
+            // ⇒ 继续等，别落到下面的 E0053 / E0065 死锁检测。
+            if self.scheduler.task_parked_on_socket(id) {
                 self.pump_socket_readiness(50);
                 continue;
             }
-            // [SR-016] 同上，**异步出站**那一族（`HTTP_REQUEST_ASYNC` /
-            // `PROCESS_RUN_ASYNC`）：等待期间**别的任务照常跑** ⇒ 出站 I/O 不
-            // 冻结整个 `SCOPE`。
-            if self.scheduler.async_waiter_count() > 0 {
+            // [项目扩展 / B-5] 目标挂在**异步出站操作**上 ⇒ 等它完成，不是死锁。
+            //
+            // ⚠ 与 socket 那条**同款**（同族的「宿主挂起」等待）：挂起期间
+            //   **别的任务照常跑**（队列每轮都先排干）⇒ 出站 I/O 不冻结整个
+            //   `SCOPE`。
+            if self.scheduler.task_parked_on_async(id) {
                 self.pump_async_readiness(50);
                 continue;
             }
@@ -12282,9 +11883,8 @@ impl Evaluator {
                 })
             });
             let cycle = target_scope.and_then(|scope_idx| {
-                // [SR-015] 与「作用域退出」那条路径**共用**同一个判定
-                //   （含 §17.7 的「互为对端不算死锁」排除项）。
-                self.detect_scope_deadlock_l1(crate::runtime::ScopeId(scope_idx))
+                self.scheduler
+                    .detect_deadlock_l1(crate::runtime::ScopeId(scope_idx))
             });
             if let Some(parked) = cycle {
                 let parked_repr = parked
@@ -12353,27 +11953,6 @@ impl Evaluator {
         id
     }
 
-    /// [SR-015] **同作用域**的 L1 死锁判定（并发册 §17.7）。
-    ///
-    /// §17.7 逐字：「在同一 `SCOPE` 内,当 ≥ 2 个任务阻塞在通道操作上
-    /// (`SEND` / `RECV` 挂起),且不存在任何可推进的对端配对(即运行队列已空、
-    /// 所有等待方都无法被唤醒)时,判定为死锁」。
-    ///
-    /// ⚠ **触发条件是调度器状态**,与「有没有人 `AWAIT`」**无关** ⇒ 这条判定
-    ///   既挂在 `AWAIT` 的驱动循环上（既有行为),也挂在**作用域退出**的路径上
-    ///   （`pop_scope`)—— 后者就是「无人 `AWAIT`」那条盲区。
-    ///
-    /// ⚠ **判据本身只有一份**：`Scheduler::detect_deadlock_l1`（runtime 侧）
-    ///   —— 它已经含 §17.7 的「**互为对端不算死锁**」排除项（同一通道上能配对
-    ///   推进的挂起收发双方先被摘掉）⇒ 本函数只是**两条调用路径共用的入口**，
-    ///   不另写一套判据。
-    fn detect_scope_deadlock_l1(
-        &self,
-        scope_id: crate::runtime::ScopeId,
-    ) -> Option<Vec<crate::runtime::TaskId>> {
-        self.scheduler.detect_deadlock_l1(scope_id)
-    }
-
     /// [v0.7 Phase B5b] Pop the innermost scope after awaiting children.
     /// [v0.7 Phase D-D] The leak detector (plan §3 D7) runs here:
     /// every channel that this scope owned is force-closed. The slot
@@ -12385,55 +11964,6 @@ impl Evaluator {
     /// — for v0.7 we don't recycle the slot, only close it.
     fn pop_scope(&mut self, id: crate::runtime::ScopeId, span: &Span) -> WlwlResult<()> {
         self.scheduler_run_until_idle(span)?;
-        // [SR-015] §17.7 L1 —— **放行之前**做一次同作用域的死锁判定。
-        //
-        // ⚠ **为什么必须放在这里（放行之前）**：本作用域的通道被强关 + 停泊方
-        //   被唤醒（X-24 的「先放行再兜底」）**之后**，那些停泊方**已经不在停泊
-        //   态**了 ⇒ L1 自然不命中 ⇒ 放在放行之后就等于**没判**。
-        //   ⇒ 放在「第一次排干之后、强关之前」这一格：**此刻**运行队列已空、
-        //   停泊方仍是停泊态 ⇒ 正是 §17.7 描述的那个状态。
-        //
-        // ⚠ **为什么不与 X-24 打架**：X-24 讲的是「**非死锁**的作用域退出要
-        //   先放行、再兜底」；而这里命中的是「**真的死锁**」的作用域 —— §17.7
-        //   要求「抛 E0065 并终止(退出码 1)」⇒ 终止，不再走放行。
-        //   非死锁的作用域（本作用域停泊方 < 2 个）**完全不受影响**：判定不
-        //   命中 ⇒ 照旧放行。
-        if let Some(parked) = self.detect_scope_deadlock_l1(id) {
-            let parked_repr = parked
-                .iter()
-                .map(|t| format!("#{}", t.0))
-                .collect::<Vec<_>>()
-                .join(", ");
-            // [v0.9 ADR-0017 §3.4] `strict_deadlock_detect`（缺省 true）⇒ E0065；
-            // 软化档只发 W0065 警告并继续（作用域退出这条路上**没有** `AWAIT`
-            // 可供「再以 E0053 报告」⇒ 软化档在此只警告）。
-            let strict = self
-                .project_manifest()
-                .map(|m| m.strict_deadlock_detect())
-                .unwrap_or(true);
-            if !strict {
-                self.emit_warning(
-                    ErrorCode::W0065,
-                    format!(
-                        "structured-concurrency deadlock detected (L1 soft): \
-                         {} task(s) parked on channel op(s) with no peer to wake them: [{}]",
-                        parked.len(),
-                        parked_repr
-                    ),
-                );
-            } else {
-                return Err(self.diag(
-                    ErrorCode::E0065,
-                    format!(
-                        "structured-concurrency deadlock detected (L1 strict): \
-                         {} task(s) parked on channel op(s) with no peer to wake them: [{}]",
-                        parked.len(),
-                        parked_repr
-                    ),
-                    span.clone(),
-                ));
-            }
-        }
         let owned = self
             .scheduler
             .scopes
@@ -12645,10 +12175,10 @@ impl Evaluator {
     //   * cell not found        -> E0020 (undefined name; reuses the
     //     "did you mean?" suggestion in `undefined_name`)
     //
-    // This implements the v1.0.4 §3.3/§3.4 rule: cells are created
-    // IMMUTABLE by `LET` and **stay** that way — there is no
-    // closure-capture upgrade (removed 2026-11-29, SR-001); `SET`
-    // against an immutable cell is `E0024` wherever it appears.
+    // This implements the spec rule "未被子作用域捕获的 cell,子作用域
+    // SET -> E0024": cells are created IMMUTABLE by `LET` and only
+    // upgraded to MUTABLE by E-CloCap when a closure captures them
+    // (see `invoke_closure`).
     fn eval_set(&mut self, args: &[Expr], span: &Span) -> WlwlResult<Outcome> {
         if args.len() != 2 {
             return Err(self.diag(
@@ -12951,16 +12481,6 @@ impl Evaluator {
         // ≤10% overhead in strict mode, which a top-level compare
         // comfortably meets. Failures raise E0033 (Phase E1) and do
         // NOT mutate any state.
-        //
-        // ⚠ [SR-010 · 2026-11-30] **安全的数值放宽**:`INTEGER` 满足 `FLOAT`
-        //   注解(运行期的 silent upcast 接受它)。规范 §5.2.1 镜像 723 明写:
-        //   「结构一致 + **安全的数值放宽**:`INTEGER` 满足 `FLOAT`(运行期的
-        //   silent upcast 接受它,**静态层的判定必须一致**,否则会拒掉运行期
-        //   认为合法的程序)」;`ADR-0010` §Decision 亦明写「`INTEGER → FLOAT`
-        //   (silent upcast, **even under strict**)」⇒ 此前这一层是**纯字符串
-        //   比较**(`expected != actual`)⇒ 拒掉了运行期认为合法的程序。
-        //   ⚠ **反方向不放宽**:`FLOAT` 实参**不**满足 `INTEGER` 注解
-        //   (会丢小数)⇒ 仍报 E0033。
         if self.strict_types {
             for (p, v) in params.iter().zip(arg_values.iter()) {
                 let Some(ann) = p.type_annotation.as_ref() else {
@@ -12968,11 +12488,7 @@ impl Evaluator {
                 };
                 let expected = ann.text.to_ascii_uppercase();
                 let actual = value_type_name(v).to_string();
-                // ⚠ 放宽只认**一个**方向:`INTEGER` → `FLOAT`。
-                //   (`value_type_name` 只对 `Value::Integer` 给 `"INTEGER"`
-                //   ⇒ `actual == "INTEGER"` 已经蕴含「值是整数」。)
-                let widened = expected == "FLOAT" && actual == "INTEGER";
-                if expected != actual && !widened {
+                if expected != actual {
                     let arg_loc = Location {
                         file: span.file.clone(),
                         line: span.line_start,
@@ -13013,13 +12529,19 @@ impl Evaluator {
         // eventually bound) is reachable through the caller.
         let caller_scopes = std::mem::take(&mut self.env.scopes);
         let captured_scopes = captured_env.scopes;
-        // [v1.0.4 §3.3 / SR-001 修复 2026-11-29] 此处**没有** E-CloCap
-        // 升级循环：可变性**建绑定时定、永不变**（LET ⇒ immutable，
-        // LET MUT ⇒ mutable），闭包捕获**不改变**它。函数体内的 `SET`
-        // 只能命中 `LET MUT` 捕获；对不可变捕获（含未捕获的 caller
-        // 回落）一律 `E0024`。v0.4/v0.6 时代的「首调升级」在这里被
-        // 判为违背 §3.3 并移除（值层 wlwl-value 的同名规则更早已删，
-        // 见其 `set_local_mut` 文档）—— 切勿重新引入。
+        // [v0.4 spec Sec. 6.4 / 附录 E.4.6 E-CloCap] Upgrade every cell
+        // in the captured environment to MUTABLE. After this point,
+        // any `SET` against these cells from inside the closure body
+        // (or from any sibling that shares the same lexical `LET`)
+        // succeeds; any `SET` against an un-captured binding raises
+        // E0024. We do this BEFORE installing the scopes so a `SET`
+        // in the body -- including in the param-binding loop -- sees
+        // the upgraded cells.
+        for scope in &captured_scopes {
+            for cell in scope.values() {
+                cell.borrow_mut().mutable = true;
+            }
+        }
         // New scope stack: [captured lexical scopes, caller scopes, fresh param scope]
         let mut new_scopes = captured_scopes;
         new_scopes.extend(caller_scopes.iter().cloned());
@@ -13698,17 +13220,6 @@ impl Evaluator {
             (Value::Null, Value::Null) => true,
             (Value::Integer(x), Value::Integer(y)) => x == y,
             (Value::Float(x), Value::Float(y)) => x == y,
-            // ⚠ [SR-012 · 2026-11-30] **跨型数值**(规范 §2.4 镜像 467:
-            //   「数字跨类型比较:`==(1, 1.0)` 为 `TRUE`」)。
-            //   规范 §7.2 镜像 831 明写:字面量模式**按 §2.4 相等匹配** ⇒
-            //   模式里的 `1` 必须能匹配值 `1.0`(反之亦然)。
-            //   ⚠ 此前这两条**不存在** ⇒ `MATCH(1.0, [[1, "int"]], "default")`
-            //     落到 default,而同一程序里 `==(1, 1.0)` 是 `TRUE`
-            //     ⇒ 自相矛盾;`LET([1, x], [1.0, 2])` 报 `E0026`。
-            //   ⚠ 口径与 `wlwl_value::values_equal`(`==` 的实现)**逐字相同**
-            //     (`i64 → f64` 的 silent upcast)⇒ 模式匹配与 `==` 不会分叉。
-            (Value::Integer(x), Value::Float(y)) => (*x as f64) == *y,
-            (Value::Float(x), Value::Integer(y)) => *x == (*y as f64),
             (Value::Boolean(x), Value::Boolean(y)) => x == y,
             (Value::String(x), Value::String(y)) => x == y,
             _ => false,
@@ -13765,17 +13276,7 @@ impl Evaluator {
                 if result.signal != Signal::None {
                     return Ok(result);
                 }
-                // ⚠ [SR-011 · 2026-11-30] 待匹配值的未消费集合里**没被分发
-                //   出去**的那部分(典型:命中臂**没有绑定** —— 通配符不建立
-                //   绑定 ⇒ 没有接收方)⇒ 必须转给本构造的**结果值**
-                //   (§8.6.3)⇒ 否则它在到达丢弃点之前就没了 ⇒ `E0103` 漏报
-                //   (缺陷形态:`LET(a, [ERR("x")]); MATCH(a, [[_, 0]], 9);`)。
-                let distributed: UnconsumedErrs = bound_sets.iter().flatten().cloned().collect();
-                let remainder = unconsumed_remainder(&v.unconsumed, &distributed);
-                return Ok(Outcome::with_unconsumed(
-                    result.value,
-                    union_unconsumed(&result.unconsumed, &remainder),
-                ));
+                return Ok(Outcome::with_unconsumed(result.value, result.unconsumed));
             }
         }
         // 3b. No match -- evaluate the (synthesized-when-omitted)
@@ -13785,13 +13286,7 @@ impl Evaluator {
         if r.signal != Signal::None {
             return Ok(r);
         }
-        // ⚠ [SR-011] 待匹配值读出来的未消费集合 ⇒ 转给 default 臂的**结果值**
-        //   (§8.6.3)⇒ 否则它在到达丢弃点之前就没了 ⇒ `E0103` 漏报(缺陷形态:
-        //   `LET(a, [ERR("x")]); MATCH(a, [[2, 0]], 9);`)。
-        Ok(Outcome::with_unconsumed(
-            r.value,
-            union_unconsumed(&v.unconsumed, &r.unconsumed),
-        ))
+        Ok(Outcome::with_unconsumed(r.value, r.unconsumed))
     }
 
     /// Attempt to match `value` against `pattern`. On success, every
@@ -16275,28 +15770,34 @@ mod tests {
     }
 
     // ────────────────────────────────────────────────────────────
-    // [v0.7 Phase C7 → v1.0.4 §3.3/§3.4] cross-task mutability (plan §5.5)
+    // [v0.7 Phase C7] cross-task cell-upgrade regression (plan §5.5)
     //
     // "跨 task 共享 cell 时,如果 cell 由 LET 创建(不可变),子 task
     // 试图 SET 会得到 E0024。如果 cell 由 LET MUT 创建,行为与
-    // 单 task 一致。不引入新可见性规则。"
+    // 单 task 一致。不引入新可见性规则,完全沿用 v0.6 §3.3/§3.4。"
     //
-    // 该口径与 v1.0.4 语言册 §3.3/§3.4、一致性册 X-13 的登记读数
-    // （「可变性建绑定时定、永不变」）逐字一致 ⇒ 本批（SR-001 修复，
-    // 2026-11-29）移除了 E-CloCap 升级循环（`invoke_closure` 与
-    // `run_task_segments` 两处）⇒ 跨任务与单任务走**同一条** E0024
-    // 路径，不再有任何例外。E0057 已在 v0.9 Step 6 移除（ADR-0018），
-    // 统一的 E0024 是唯一规范面。
+    // C7 evaluation (plan §4.4 "E0024 复用,待评估"): stays on
+    // **E0024**. §5.5 forbids new visibility rules, so the
+    // cross-task SET failure is the same E0024 the single-task path
+    // raises. E0057 was REMOVED in v0.9 Step 6 (ADR-0018); there
+    // is no native-code trigger site for it in v0.9. The unified
+    // E0024 path is the canonical surface.
+    //
+    // E-CloCap note: invoke_closure upgrades EVERY cell in the
+    // callee's captured env to MUTABLE (v0.6 §6.4), including
+    // cells the child body only reads. That is existing §3.4
+    // behaviour and is intentionally unchanged across SPAWN.
     // ────────────────────────────────────────────────────────────
 
     #[test]
-    fn c7_child_set_on_captured_immutable_let_is_e0024() {
-        // Parent LET(x)（不可变）; child closure captures x and SETs it.
-        // 与单任务嵌套调用完全同口径：E0024（v1.0.4 §3.3/§3.4）。
+    fn c7_child_set_on_captured_let_upgrades_like_single_task() {
+        // Parent LET(x); child closure captures x and SETs it.
+        // E-CloCap fires at the child invoke (same as a single-task
+        // nested call), so the SET succeeds and the mutation is
+        // visible to the parent through the shared cell.
         let src = "SCOPE(FUN(() , LET(x, 1); LET(h, SPAWN(FUN(() , SET(x, 2)))); AWAIT(h); x));";
-        let err =
-            run(src).expect_err("SET on a captured immutable LET must stay E0024 across SPAWN");
-        assert_eq!(err.diagnostic().code, ErrorCode::E0024);
+        let v = run(src).expect("captured-LET SET from child should upgrade and succeed");
+        assert_eq!(v, Value::Integer(2));
     }
 
     #[test]
@@ -16333,17 +15834,17 @@ mod tests {
     fn c7_set_on_uncaptured_let_stays_e0024_across_spawn() {
         // Plan §5.5 "不引入新可见性规则": a LET cell that is NOT in
         // the child closure's captured env stays IMMUTABLE across
-        // SPAWN. A name resolved via caller-scope fallthrough
+        // SPAWN. E-CloCap only upgrades captured_env cells (v0.6
+        // §6.4), so a name resolved via caller-scope fallthrough
         // (late-bound: the child closure is defined BEFORE the LET)
-        // is E0024 — same code as single-task, not E0057.
+        // is never upgraded and SET is E0024 — same code as
+        // single-task, not E0057.
         //
-        // Contrast c7_child_set_on_captured_immutable_let_is_e0024:
-        // there the child's `SET(x, …)` targets a cell that IS in the
-        // captured env — and it still fails with E0024, because
-        // mutability is fixed at binding time (v1.0.4 §3.3; E-CloCap
-        // upgrade removed 2026-11-29, SR-001). The late-bound shape
-        // here fails for the additional reason that `late` never even
-        // reaches captured_env. Two different lookup paths, one rule.
+        // Contrast c7_child_set_on_captured_let_upgrades_like_single_task:
+        // inline `FUN` clones the whole current env (§3.4 cell
+        // references), so `x` is already in captured_env and gets
+        // upgraded. That is existing E-CloCap behaviour, not a new
+        // task-boundary rule.
         let src = r#"
             SCOPE(FUN(() ,
                 LET(f, FUN(() , SET(late, 2)));
@@ -16414,7 +15915,7 @@ mod tests {
         // parent scope; both writes land on one cell.
         let src = r#"
             SCOPE(FUN(() ,
-                LET MUT(s, "init");
+                LET(s, "init");
                 LET(set, FUN((x), SET(s, x)));
                 LET(a, SPAWN(FUN(() , set("from-a"))));
                 AWAIT(a);
@@ -16434,7 +15935,7 @@ mod tests {
         // parent getter observes the write after AWAIT.
         let src = r#"
             SCOPE(FUN(() ,
-                LET MUT(s, "init");
+                LET(s, "init");
                 LET(get, FUN((), s));
                 LET(set, FUN((x), SET(s, x)));
                 LET(h, SPAWN(FUN(() , set("updated"))));
@@ -16467,9 +15968,7 @@ mod tests {
     #[test]
     fn c8_spawned_recursive_closure_shares_cell() {
         // Recursive stepper built in the parent, run in the child —
-        // same shared-cell + mutability rules as single-task
-        // recursion (v1.0.4 §3.3: no capture upgrade; these are
-        // `LET MUT` bindings).
+        // same E-CloCap + shared-cell rules as single-task recursion.
         let src = r#"
             SCOPE(FUN(() ,
                 LET MUT(i, 0);
@@ -18499,14 +17998,13 @@ mod tests {
     #[test]
     fn control_while_sum() {
         // Sum 1..10 with a while loop. Accumulation goes through a
-        // closure capturing the `total`/`i` cells: v1.0.4 §3.3 —
-        // mutability is fixed at binding time and closures do NOT
-        // upgrade captured cells ⇒ the accumulators are `LET MUT`
-        // (a loop-body LET now shadows per §6.6, Phase I1).
+        // closure capturing the `total`/`i` cells (spec §6.4: SET is
+        // only legal on captured bindings; a loop-body LET now shadows
+        // per §6.6, Phase I1).
         let src = r#"
             LET(main, FUN((),
-                (LET MUT(total, 0);
-                 LET MUT(i, 1);
+                (LET(total, 0);
+                 LET(i, 1);
                  LET(add, FUN((v), (SET(total, +(total, v)); total)));
                  LET(inc, FUN((), SET(i, +(i, 1))));
                  WHILE(<(i, 11), (add(i); inc()));
@@ -18522,7 +18020,7 @@ mod tests {
         // Sum 1..5 using FOR, accumulating via a captured cell.
         let src = r#"
             LET(main, FUN((),
-                (LET MUT(total, 0);
+                (LET(total, 0);
                  LET(add, FUN((v), (SET(total, +(total, v)); total)));
                  FOR(i, [1, 2, 3, 4, 5], add(i));
                  total)
@@ -18537,7 +18035,7 @@ mod tests {
         // Break out of a FOR loop early.
         let src = r#"
             LET(main, FUN((),
-                (LET MUT(total, 0);
+                (LET(total, 0);
                  LET(add, FUN((v), (SET(total, +(total, v)); total)));
                  FOR(i, [1, 2, 3, 4, 5],
                      IF(==(i, 3),
@@ -18557,7 +18055,7 @@ mod tests {
         // CONTINUE skips the rest of the body.
         let src = r#"
             LET(main, FUN((),
-                (LET MUT(total, 0);
+                (LET(total, 0);
                  LET(add, FUN((v), (SET(total, +(total, v)); total)));
                  FOR(i, [1, 2, 3, 4, 5],
                      IF(==(i, 3),
@@ -18677,22 +18175,21 @@ mod tests {
 
     // ---- P4-A2: closure cell semantics + SET ----
     //
-    // v1.0.4 §3.3/§3.4 (E-CloCap removed 2026-11-29, SR-001):
-    //   * `LET` creates an IMMUTABLE cell; `LET MUT` a mutable one —
-    //     and the flag never changes, not even when a closure
-    //     captures the cell.
+    // spec v0.4 搂6.4 / 附录 E.4.6:
+    //   * `LET` creates an IMMUTABLE cell in the current scope.
+    //   * When a closure captures the cell (E-CloCap, fired at
+    //     closure call time), the cell is upgraded to MUTABLE.
     //   * `SET(target, value)` looks up the cell: mutable -> write;
     //     IMMUTABLE -> E0024; not found -> E0020.
 
     /// Classic counter pattern: closure mutates a captured variable
     /// and the mutation is visible to subsequent calls and to other
-    /// closures that share the same cell. The accumulator is declared
-    /// `LET MUT` per v1.0.4 §3.3 (mutability is fixed at binding time).
+    /// closures that share the same cell.
     #[test]
     fn p4_a2_closure_counter() {
         let src = r#"
             LET(make_counter, FUN((),
-                LET MUT(count, 0);
+                LET(count, 0);
                 FUN((),
                     SET(count, +(count, 1));
                     count
@@ -18711,7 +18208,7 @@ mod tests {
     #[test]
     fn p4_a2_closure_shared_cell() {
         let src = r#"
-            LET MUT(s, "init");
+            LET(s, "init");
             LET(get, FUN((), s));
             LET(set, FUN((x), SET(s, x)));
             set("updated");
@@ -18719,8 +18216,8 @@ mod tests {
         "#;
         // After set("updated"), the cell behind s is "updated";
         // get() reads "updated" because both closures share the
-        // same outer-scope cell. The cell is mutable because the
-        // binding said `LET MUT` (v1.0.4 §3.3 — no capture upgrade).
+        // same outer-scope cell (E-CloCap upgraded it to MUTABLE
+        // when either closure was called).
         assert_eq!(run(src).unwrap(), Value::String("updated".into()));
     }
 
@@ -18730,7 +18227,7 @@ mod tests {
     #[test]
     fn p4_a2_closure_shared_cell_increment() {
         let src = r#"
-            LET MUT(s, 0);
+            LET(s, 0);
             LET(add, FUN((x), SET(s, +(s, x))));
             add(10);
             add(32);
@@ -18741,8 +18238,7 @@ mod tests {
     }
 
     /// `SET` on a binding in the same scope (not captured) raises
-    /// E0024 per v1.0.4 §3.3/§3.4: the cell is IMMUTABLE and there
-    /// is no capture upgrade (removed 2026-11-29, SR-001).
+    /// E0024 per spec 搂6.4: cells are IMMUTABLE until captured.
     #[test]
     fn p4_a2_set_non_captured_is_e0024() {
         let src = r#"
@@ -18785,19 +18281,18 @@ mod tests {
         assert_eq!(err.diagnostic().code, ErrorCode::E0030);
     }
 
-    /// `LET MUT` + `SET` + read round-trip: verify the cell machinery
+    /// `LET` + `SET` + read round-trip: verify the cell machinery
     /// works for the "closure that accumulates via SET" pattern.
-    /// Note: v1.0.4 §3.3 — there is no closure-capture upgrade
-    /// (removed 2026-11-29, SR-001), so accumulators captured by a
-    /// closure must be declared `LET MUT`; a plain `LET` captured
-    /// this way is E0024 (see `p4_a2_captured_let_set_is_e0024_during_call`).
+    /// Note: SET on `i` from a WHILE body where `i` is not captured
+    /// is E0024 per spec 搂6.4; here we wrap the loop in a closure
+    /// `loop` that captures `i` so E-CloCap upgrades the cell.
     #[test]
     fn p4_a2_let_set_read_roundtrip() {
         let src = r#"
             LET(accum, FUN((n),
-                LET MUT(s, 0);
+                LET(s, 0);
                 LET(step, FUN((x), SET(s, +(s, x))));
-                LET MUT(i, 1);
+                LET(i, 1);
                 LET(loop, FUN((),
                     IF(<=(i, n),
                         step(i);
@@ -18814,43 +18309,25 @@ mod tests {
         assert_eq!(run(src).unwrap(), Value::Integer(55));
     }
 
-    /// [v1.0.4 §3.3 / SR-001 修复 2026-11-29] There is **no** mutability
-    /// upgrade — neither during nor after a call: a captured `LET`
-    /// binding stays immutable forever (E-CloCap removed; see
-    /// `invoke_closure`).
+    /// The mutability upgrade is *not* reverted when the closure
+    /// returns: once captured, the cell stays MUTABLE for the rest
+    /// of the program (per E-CloCap -- "captured cells stay MUTABLE").
     #[test]
-    fn p4_a2_captured_let_set_is_e0024_during_call() {
+    fn p4_a2_mutable_upgrade_persists_after_closure_returns() {
+        // `s` is captured by the inner closure. After `inner` returns,
+        // `s` is still MUTABLE in the outer scope, so SET works
+        // directly from the outer scope.
         let src = r#"
             LET(outer, FUN((),
                 LET(s, 0);
                 LET(inner, FUN((), SET(s, 100)));
-                inner();
-                s
-            ));
-            outer()
-        "#;
-        let err =
-            run(src).expect_err("SET on a captured immutable LET must be E0024 during the call");
-        assert_eq!(err.diagnostic().code, ErrorCode::E0024);
-    }
-
-    #[test]
-    fn p4_a2_no_upgrade_persists_after_closure_returns() {
-        // Same shape as the old upgrade-pinning test: the inner call
-        // only READS `s`; the outer `SET(s, 200)` after the call must
-        // still be E0024 — a call leaves no mutability behind.
-        let src = r#"
-            LET(outer, FUN((),
-                LET(s, 0);
-                LET(inner, FUN((), s));
                 inner();
                 SET(s, 200);
                 s
             ));
             outer()
         "#;
-        let err = run(src).expect_err("no mutability upgrade persists after a closure returns");
-        assert_eq!(err.diagnostic().code, ErrorCode::E0024);
+        assert_eq!(run(src).unwrap(), Value::Integer(200));
     }
     #[test]
     fn fun_return_void() {
@@ -20422,30 +19899,6 @@ entry = "main.wll"
         );
     }
 
-    /// [SR-009 · 2026-11-30] 累加器 cell 的 `LEN` 必须与普通数组 / 字符串
-    /// **逐字相同** —— 缺这一臂时它报 `E0030: LEN: expected
-    /// string/array/dict, got array`(**文案自相矛盾**:说期待 array、又报
-    /// got array)。
-    ///
-    /// ⚠ 这一臂**当前从用户代码不可达**(数组累加器的逃逸分析把累加器的
-    ///   任何其它出现都判否 ⇒ 用户读不到 cell)⇒ 这条是**防御性**的
-    ///   单元级守卫 —— 与字典版的 `DictCell` 臂同款(那一臂可达:字典
-    ///   累加器的只读内建白名单里有 `LEN`)。
-    #[test]
-    fn builtin_len_on_accumulator_cells_matches_the_plain_forms() {
-        let arr_cell = Value::Cell(wlwl_value::CellVec::new(vec![
-            Value::Integer(1),
-            Value::Integer(2),
-            Value::Integer(3),
-        ]));
-        let out = builtin_len(&mut Evaluator::new(), vec![arr_cell]).expect("LEN of an array cell");
-        assert_eq!(out.value, Value::Integer(3));
-
-        let str_cell = Value::CellStr(wlwl_value::CellStr::new("hello".to_string()));
-        let out = builtin_len(&mut Evaluator::new(), vec![str_cell]).expect("LEN of a string cell");
-        assert_eq!(out.value, Value::Integer(5));
-    }
-
     #[test]
     fn builtin_push_arity_wrong() {
         let err = run("PUSH([1]);").unwrap_err();
@@ -21211,11 +20664,10 @@ entry = "main.wll"
 
     #[test]
     fn while_with_break_exits_loop() {
-        // Break terminates the loop; consume the signal. The counter
-        // is a captured `LET MUT` cell mutated via SET inside a
-        // closure (v1.0.4 §3.3: no capture upgrade, SR-001).
+        // Break terminates the loop; consume the signal. The counter is
+        // a captured cell mutated via SET inside a closure (§6.4).
         let v = run("LET(main, FUN((), \
-             (LET MUT(i, 0); \
+             (LET(i, 0); \
              LET(inc, FUN((), SET(i, +(i, 1)))); \
              WHILE(<(i, 10), IF(==(i, 3), BREAK(), inc())); \
              i))); \
@@ -21227,7 +20679,7 @@ entry = "main.wll"
     #[test]
     fn for_over_array() {
         let v = run("LET(main, FUN((), \
-             (LET MUT(s, 0); \
+             (LET(s, 0); \
              LET(add, FUN((v), (SET(s, +(s, v)); s))); \
              FOR(x, [1, 2, 3], add(x)); \
              s))); \
@@ -21241,7 +20693,7 @@ entry = "main.wll"
         // FOR over a dict iterates the keys (sorted).
         let v = run(r#"
             LET(main, FUN((),
-                (LET MUT(s, 0);
+                (LET(s, 0);
                  LET(add, FUN((v), (SET(s, +(s, v)); s)));
                  FOR(k, ["a": 1, "b": 2], add(1));
                  s)
@@ -21256,7 +20708,7 @@ entry = "main.wll"
     fn for_over_string() {
         let v = run(r#"
             LET(main, FUN((),
-                (LET MUT(s, 0);
+                (LET(s, 0);
                  LET(add, FUN((v), (SET(s, +(s, v)); s)));
                  FOR(c, "abc", add(1));
                  s)
@@ -21276,7 +20728,7 @@ entry = "main.wll"
     #[test]
     fn for_with_break_exits_loop() {
         let v = run("LET(main, FUN((), \
-             (LET MUT(s, 0); \
+             (LET(s, 0); \
              LET(add, FUN((v), (SET(s, +(s, v)); s))); \
              FOR(i, [1, 2, 3, 4, 5], IF(==(i, 3), BREAK(), add(i))); \
              s))); \
@@ -21289,7 +20741,7 @@ entry = "main.wll"
     #[test]
     fn for_with_continue_skips_rest_of_body() {
         let v = run("LET(main, FUN((), \
-             (LET MUT(s, 0); \
+             (LET(s, 0); \
              LET(add, FUN((v), (SET(s, +(s, v)); s))); \
              FOR(i, [1, 2, 3, 4, 5], IF(==(i, 3), CONTINUE(), add(i))); \
              s))); \
@@ -23221,7 +22673,7 @@ TYPE(v);
         // LET shadows per §6.6 (Phase I1).
         let src = r#"
             LET(main, FUN((),
-                (LET MUT(out, "");
+                (LET(out, "");
                  LET(append, FUN((s), (SET(out, +(out, s)); out)));
                  FOR(i, [1, 2, 3], append(FORMAT("[{0}]", i)));
                  out)
@@ -24051,7 +23503,7 @@ TYPE(v);
         let err = run_std(
             r#"
             IMPORT("wlwl:std.collection", ["MAP"]);
-            LET MUT(counter, 0);
+            LET(counter, 0);
             MAP([1, 2, 3, 4], FUN((x),
                 SET(counter, +(counter, 1));
                 IF(>(x, 2), ERR("boom"), *(x, x))
@@ -25506,16 +24958,15 @@ TYPE(v);
             run("CONCAT([], [1]);").unwrap(),
             Value::Array(vec![Value::Integer(1)])
         );
-        // ⚠ [SR-032 · 2026-12-07] **两个 `STRING` 实参不再被接受** ——
-        //   规范 §18.3 / §10.4:`CONCAT` 是**两数组连接**(不是字符串拼接;
-        //   字符串拼接走 `+`)⇒ `STRING` 实参属**类型错** ⇒ `E0030`。
-        //   (此前这一支返回**码点数组** ⇒ 与规范分叉。)
-        let err = run(r#"CONCAT("ab", "cd");"#).unwrap_err();
-        assert_eq!(err.diagnostic().code, ErrorCode::E0030);
-        // 迁移写法:字符串拼接走 `+` ⇒ 值逐字不变。
+        let v = run(r#"CONCAT("ab", "cd");"#).unwrap();
         assert_eq!(
-            run(r#"+("ab", "cd");"#).unwrap(),
-            Value::String("abcd".to_string())
+            v,
+            Value::Array(vec![
+                Value::Integer(97),
+                Value::Integer(98),
+                Value::Integer(99),
+                Value::Integer(100)
+            ])
         );
         let err = run("CONCAT(1, 2);").unwrap_err();
         assert_eq!(err.diagnostic().code, ErrorCode::E0030);
@@ -27268,7 +26719,7 @@ entry = "main.wll"
     //   * CLASS(name, parent, members) → Value::Class
     //   * NEW(cls, args...) → Value::Instance
     //
-    // E0050 (inheritance cycle) and E0050 (NEW arity mismatch)
+    // E0050 (inheritance cycle) and E0051 (NEW arity mismatch)
     // activate here. The `THIS` builtin is still NOT registered
     // — calling `THIS` inside `init` raises E0020 (undefined
     // name), which is the intentional contract for 9a-2; Step
@@ -27434,7 +26885,7 @@ entry = "main.wll"
     fn v09s9a2_new_arity_mismatch_returns_e0050() {
         // Plan §4.3: NEW must match init's arity (including
         // self). 3-arg init expects 3 NEW args (cls + 2 user);
-        // calling NEW with 4 args raises E0050.
+        // calling NEW with 4 args raises E0051.
         let src = r#"
             LET(C, CLASS("C", NULL, [
                 ["init", FUN((self, x: INTEGER), NULL)]
@@ -27453,7 +26904,7 @@ entry = "main.wll"
     fn v09s9a2_new_too_few_args_returns_e0050() {
         // Mirror of the too-many-args case. The init expects 2
         // user args (cls + 2); NEW with only 1 user arg raises
-        // E0050 with a clear "expected N, got M" message.
+        // E0051 with a clear "expected N, got M" message.
         let src = r#"
             LET(C, CLASS("C", NULL, [
                 ["init", FUN((self, x: INTEGER, y: INTEGER), NULL)]
@@ -27688,8 +27139,7 @@ entry = "main.wll"
         // [v0.9 Step 9a-3 / plan §4.3] The first `THIS()` call
         // atomically flips `this_token.moved` to true; a
         // second call within the same method body observes the
-        // flag and raises E0032 (E0095 is reserved, never
-        // emitted). We lock this here so future
+        // flag and raises E0095. We lock this here so future
         // refactors that move the bool flip out of
         // `ThisToken::try_consume` (e.g. to a separate "consume
         // gate" struct) must update the test in lock-step.

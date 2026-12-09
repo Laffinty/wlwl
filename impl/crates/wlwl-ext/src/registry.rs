@@ -14,7 +14,7 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::rc::Rc;
 
 use wlwl_error::{ErrorCode, Location, WlwlDiagnostic, WlwlError};
-use wlwl_value::{ExtMember, ExtMemberCall, ExtNamespace, ExtRegistry, Outcome, Value};
+use wlwl_value::{DictInner, ExtMember, ExtMemberCall, ExtNamespace, ExtRegistry, Outcome, Value};
 
 use crate::abi::{self, WlwlExtHost, WlwlExtV1};
 use crate::dynlib::Library;
@@ -178,21 +178,7 @@ pub(crate) fn build(
                 )));
             };
             let qualified = format!("{}:{}", path, name);
-            // ⚠ [SR-055] **重名成员 ⇒ 契约错误**。
-            //
-            // 此前这里是 `members.insert(...)` **不看返回值** ⇒ `HashMap`
-            // 悄悄把前一个**同名**成员顶掉 ⇒ 扩展里那个成员**永远调不到**,
-            // 而宿主**一声不吭**(扩展作者拿到的是「加载成功」)。
-            //
-            // ⚠ **行为不对等**:同一个扩展里声明了两次同一个**命名空间**
-            //   **本来就报错**(`ExtLoadError::NamespaceDuplicate`,见上
-            //   面 `:142-144`)⇒ 同一个扩展里声明了两次同一个**成员**却
-            //   **静默覆盖** ⇒ 一处报错、一处沉默 ⇒ 这里补成同样报错。
-            //
-            // ⚠ **零新增诊断码**:宿主侧加载失败走 `ExtLoadError`(调用方打
-            //   stderr 一行 + 非零退出码),**不是**语言诊断 ⇒ 用**既有**的
-            //   `Contract` 变体(ABI 数据自相矛盾),不新增任何 E/W 码。
-            let previous = members.insert(
+            members.insert(
                 name.clone(),
                 ExtMember {
                     name: name.clone(),
@@ -208,12 +194,6 @@ pub(crate) fn build(
                     ),
                 },
             );
-            if previous.is_some() {
-                return Err(ExtLoadError::Contract(format!(
-                    "namespace '{}' declares the member '{}' more than once",
-                    path, name
-                )));
-            }
         }
         registry
             .insert_namespace(ExtNamespace {
@@ -253,23 +233,6 @@ fn make_member_call(
         let text = payload.to_string();
         // ── 2. 用宿主分配器分配 `args_json` ─────────────────────────────
         // ⚠ 扩展**只读**这个缓冲；调用返回后由宿主释放（头文件写死了这一点）。
-        //
-        // ⚠ [SR-020 修复 2026-11-30] ABI 的分配器签名是 `fn(size: u32)`
-        //   （`abi.rs` 的 `ExtAllocFn`）⇒ 载荷长度**必须**先落在 u32 内，
-        //   否则 `text.len() as u32` 会**静默截断**：按截断后的小值分配、
-        //   却按全量 `text.len()` 拷贝 ⇒ **堆越界写**。
-        //   可达性极低（需 ≥ 4 GiB 实参 JSON），但这是信任边界上的内存
-        //   安全问题 ⇒ 直接诊断化，不改 ABI。
-        if text.len() > (u32::MAX as usize) - 1 {
-            return Err(ext_diag(
-                ErrorCode::E0030,
-                format!(
-                    "arguments to extension member '{}' are too large for the extension ABI ({} bytes)",
-                    qualified,
-                    text.len()
-                ),
-            ));
-        }
         let args_ptr = unsafe { host_alloc(text.len() as u32 + 1) };
         if args_ptr.is_null() {
             return Err(ext_diag(
@@ -318,13 +281,12 @@ fn make_member_call(
 fn interpret(qualified: &str, rc: i32, payload: Option<String>) -> Result<Outcome, WlwlError> {
     let Some(text) = payload else {
         // 扩展没交载荷：要么它失败了，要么它压根没写。
-        // ⚠ [SR-059 修复 2026-12-07] 载荷**曾经**是一个**字符串** ⇒ 它是
-        //   std 全域 `{kind, op, reason}` 载荷形状的**孤例**（同一族里两套形状）。
-        //   ⇒ 与下面「扩展报失败但没给 `err` 载荷」那条分支**同形**。
-        return Ok(Outcome::normal(ext_err(
-            qualified,
-            format!("extension member returned no payload (code {rc})"),
-        )));
+        return Ok(Outcome::normal(Value::Err(Box::new(Value::String(
+            format!(
+                "extension member '{}' returned no payload (code {})",
+                qualified, rc
+            ),
+        )))));
     };
     let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
         ext_diag(
@@ -353,13 +315,23 @@ fn interpret(qualified: &str, rc: i32, payload: Option<String>) -> Result<Outcom
     }
     if rc != 0 {
         // 扩展报失败,但没给 `err` 载荷 ⇒ 宿主自己造一个 ERR 值。
-        // ⚠ [SR-059 修复 2026-12-07] `kind` 曾经是 snake_case 的
-        //   `extension_error` ⇒ 与 std 全域的 PascalCase 家族名
-        //   （`FsError` / `HttpError` / …）分叉 ⇒ 统一成 `ExtensionError`。
-        return Ok(Outcome::normal(ext_err(
-            qualified,
-            format!("extension member returned code {rc} without an error payload"),
-        )));
+        let entries = vec![
+            (
+                Value::String("kind".into()),
+                Value::String("extension_error".into()),
+            ),
+            (Value::String("op".into()), Value::String(qualified.into())),
+            (
+                Value::String("reason".into()),
+                Value::String(format!(
+                    "extension member returned code {} without an error payload",
+                    rc
+                )),
+            ),
+        ];
+        return Ok(Outcome::normal(Value::Err(Box::new(Value::Dict(
+            std::rc::Rc::new(DictInner::new(entries)),
+        )))));
     }
     match map.remove("value") {
         Some(v) => Ok(Outcome::normal(json::json_to_value(&v))),
@@ -371,33 +343,6 @@ fn interpret(qualified: &str, rc: i32, payload: Option<String>) -> Result<Outcom
             ),
         )),
     }
-}
-
-/// **宿主自造**的扩展失败载荷 ⇒ `ERR([kind, op, reason])`。
-///
-/// ⚠ **形状照抄 std 全域**（`std.fs` 的 `fs_err` / `std.net` 的 `http_error` /
-///   `std.log` 的 `log_err` / `std.process` 的 `proc_err` / …）⇒ 三个键
-///   `kind` / `op` / `reason`，值**全是字符串**。
-///
-/// ⚠ `kind` 是**家族名**，取 PascalCase（`FsError` / `HttpError` / …）——
-///   std 全域**没有** snake_case 的 `kind` ⇒ 这里取 `ExtensionError`
-///   （与扩展自己的 `TlsError` / `CryptoError` 同族同款）。
-///
-/// ⚠ `op` 取**限定名** `"<ns>:<member>"`：扩展命名空间是**运行期**的、
-///   不进公共面 ⇒ 裸成员名不唯一（两个扩展都可能有 `hello`）；
-///   限定名正是 ABI 规定的**运行期派发键**（`include/wlwl_ext.h`）。
-///
-/// ⚠ **只用于宿主自己造的 ERR**（扩展自己交上来的 `{"err": {...}}` 载荷
-///   **原样透传** ⇒ 它的 `kind` 是扩展自己的家族名，宿主不改写）。
-fn ext_err(op: &str, reason: impl Into<String>) -> Value {
-    Value::Err(Box::new(Value::dict(vec![
-        (
-            Value::String("kind".into()),
-            Value::String("ExtensionError".into()),
-        ),
-        (Value::String("op".into()), Value::String(op.into())),
-        (Value::String("reason".into()), Value::String(reason.into())),
-    ])))
 }
 
 /// `{"err": {...}}` 的载荷 ⇒ ERR 值的内容（一个字典）。
@@ -415,7 +360,7 @@ fn err_payload(err: &serde_json::Value, qualified: &str) -> Result<Value, WlwlEr
         .iter()
         .map(|(k, v)| (Value::String(k.clone()), json::json_to_value(v)))
         .collect();
-    Ok(Value::dict(entries))
+    Ok(Value::Dict(std::rc::Rc::new(DictInner::new(entries))))
 }
 
 /// 宿主侧的诊断（扩展边界上的失败 = 语言面失败 ⇒ **既有**诊断码）。
