@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | **Proposed**,待业主裁决(D1–D4;其中 **D1 是语言级语义裁决**) |
+| **Status** | **Proposed**,待业主裁决(D1–D4;其中 **D1 是语言级语义裁决**) —— **业主拍板单见审计报告 §11.6**（一页版：推荐 / 代价 / 不裁决的后果） |
 | **Date** | 2026-12-07 |
 | **Deciders** | Li(project lead) |
 | **Related** | 审计报告 `docs/plan/wlwl-v0.12.1-static-review-20261128.md` 的 **SR-033 / SR-034 / SR-042**（§6 P2 · §8 性能机会第 1/2 位 · §11.4 立项材料）、语言核心册 **§19.1**（值语义）/ **§18.3.1**（复杂度上界）/ **§2.1**（插入序可观察）/ **§3.3**（不可变绑定 `E0024`）/ 一致性册 §5.4 **X-13**（可变性建绑定时定）；[`ADR-0025`](0025-array-quadratic-cost-routes.md)（数组二次代价路线）、[`ADR-0032`](0032-l0b-mutable-accumulator.md)（可变累加器）、[`ADR-0035`](0035-dict-hash-index-and-write-amortization.md)（字典哈希索引与写路径摊还） |
