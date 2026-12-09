@@ -568,6 +568,8 @@
 
 ⚠ **仍然只差那几行**：日志端点（`/actions/jobs/{id}/logs`）要鉴权、check-run 的 `output`/`annotations` 都是空 ⇒ **需要业主从 run 页面复制 `cargo-deny check` 那一步的输出**（现在这一步**真的会跑**，输出很可能只有 1~3 行）。⚠ 若确认是公告库取不到 ⇒ 修法方向是**在 CI 里缓存/固定公告库**（`Swatinem/rust-cache` 缓存 `$CARGO_HOME/advisory-dbs`，或 `[advisories] db-urls` 指镜像），**但不在拿到日志前动手**（不猜着改 CI）。
 
+**2026-12-09（业主授权后）**：**把「等人工贴日志」这个卡点拆掉了** —— `.github/workflows/ci.yml` 的 `cargo-deny check` 一步改为：全量输出 `tee` 到 `deny.log` + **失败时逐行发 `::error::` annotation** ⇒ annotation 可从 check-run 的 annotations 端点**无需鉴权**读到 ⇒ **下一次这条门禁红时，我自查即可**（不必再等人工复制）。⚠ **只改这一步**、**不改判定标准**、**不猜根因**（不缓存公告库 / 不固定 db-urls / 不动 `deny.toml`）。本地自检（Git Bash，按与 run 块**逐字一致**的形状）：失败分支逐行发出 annotation 且退出码原样（EXIT=1）· 成功分支不发 annotation（EXIT=0）· `ci.yml` 经 `yaml.safe_load` 解析通过。
+
 ### 11.4 批次三剩余 5 项 · 立项材料（2026-12-07 起草）
 
 > 这 5 项**都不是「接着修」能推进的**，而是**立项**动作：要么需要一次规范仓发版窗口（新诊断码 / 新条款），要么需要一份 ADR（语言级语义裁决），要么需要跨仓 push 授权。下文是**方案与裁决点**，不是既成结论 —— 每条都标明了「产出物」与「需要的裁决」。
